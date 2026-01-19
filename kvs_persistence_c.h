@@ -45,7 +45,6 @@ KVError kv_full_persistrence_wirte(KVPersistenceHandle handle, const char* key, 
 // 从容器刷盘到文件（适配统一容器的接口）
 KVError kv_persistence_save_from_container(KVPersistenceHandle handle, kvs_container_t *container);
 
-
 // 增量持久化操作集合
 
 // 创建增量持久化操作句柄实例
@@ -61,14 +60,12 @@ KVError kv_Ipersistence_open_read(KVPersistenceHandle handle);
 // 关闭文件
 KVError kv_Ipersistence_close(KVPersistenceHandle handle);
 
-// 从增量文件中加载KV到容器（适配统一容器接口）
+// 从增量文件中加载指令并且执行到容器（适配统一容器接口）
 KVError kv_Ipersistence_load_to_container(KVPersistenceHandle handle, kvs_container_t *container);
 
 //  将kv对追加写入增量文件
-KVError kv_Ifull_persistrence_app(KVPersistenceHandle handle, const char* command, const char* key, const char* value);
+KVError kv_incr_persistrence_app(KVPersistenceHandle handle, const char* command, const char* key, const char* value);
 
-// 从容器刷盘到增量文件（适配统一容器的接口）
-KVError kv_Ipersistence_save_from_container(KVPersistenceHandle handle, kvs_container_t *container);
 
 #ifdef __cplusplus
 }

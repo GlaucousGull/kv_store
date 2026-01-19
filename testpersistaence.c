@@ -6,8 +6,8 @@ void kv_printf(const char* key, const char* value, void* arg) {
     printf("key --> %s\t value --> %s\n", key, value);
 }
 
-int main() {
-    // 使用本地容器实例，避免依赖全局符号
+int test_full() {
+        // 使用本地容器实例，避免依赖全局符号
     kvs_container_t container;
     memset(&container, 0, sizeof(container));
     if (kvs_container_create(&container) != 0) {
@@ -58,5 +58,34 @@ int main() {
     // 释放资源
     kv_persistence_destroy(handle);
     kvs_container_destroy(&container);
+    return 0;
+}
+
+void test_incr() {
+    // 创建容器句柄
+    kvs_container_t container;
+    memset(&container, 0, sizeof(container));
+    kvs_container_create(&container);
+    KVPersistenceHandle handle = kv_Ipersistence_create("./kvIncrTest.txt");
+
+    kv_Ipersistence_load_to_container(handle, &container);
+
+    kvs_container_foreach(&container, kv_printf, NULL);
+
+    kv_Ipersistence_open_write(handle);
+    
+    kv_incr_persistrence_app(handle, "SET", "chenajiao1", "21");
+    kv_incr_persistrence_app(handle, "SET", "chenajiao2", "22");
+    kv_incr_persistrence_app(handle, "SET", "chenajiao3", "23");
+    kv_incr_persistrence_app(handle, "SET", "chenajiao4", "24");
+
+    kv_persistence_close(handle);
+    
+    kvs_container_destroy(&container);
+    kv_persistence_destroy(handle);
+}
+
+int main() {
+    test_incr();
     return 0;
 }

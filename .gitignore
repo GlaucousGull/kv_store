@@ -1,0 +1,22 @@
+# 在项目根目录创建.gitignore，写入需要排除的文件/目录
+cat > .gitignore << EOF
+# 编译产物目录
+bin/
+build/
+lib/
+
+# 临时文件
+*.o
+*.so
+*.a
+.DS_Store
+*.swp
+*.swo
+*~
+
+# CMake临时文件
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+Makefile
+EOF

@@ -22,7 +22,7 @@
 
 #define KVS_MAX_TOKENS		128
 
-#define KVS_CONTAINER       1
+#define KVS_CONTAINER       0x2
 
 #define ENABLE_ARRAY		KVS_CONTAINER & 0x1
 #define ENABLE_RBTREE		KVS_CONTAINER & 0x2
@@ -49,7 +49,7 @@ typedef struct kvs_array_item_s {
 	char *value;
 } kvs_array_item_t;
 
-#define KVS_ARRAY_SIZE		1024
+#define KVS_ARRAY_SIZE		4096
 
 typedef struct kvs_array_s {
 	kvs_array_item_t *table;
@@ -194,8 +194,16 @@ extern kvs_htable_t global_hash;
 extern kvs_skiplist_t global_skiplist;
 #endif
 
+// 主控制宏：定义持久化模式（位掩码组合）
+#define KVS_PERSISTENCE_MODE    0x3  // 0x1=全量 0x2=增量 0x3 全部启用
+
+#define ENABLE_FULL_PERSISTENCE  (KVS_PERSISTENCE_MODE & 0x1)  // 开启全量模式
+#define ENABLE_INCR_PERSISTENCE  (KVS_PERSISTENCE_MODE & 0x2)  // 开启增量模式
+
+#if ENABLE_FULL_PERSISTENCE
 // 刷盘接口
 int kv_persist_flush();
+#endif
 
 // 容器创建接口
 int init_kvengine(void);
@@ -203,9 +211,18 @@ int init_kvengine(void);
 // 容器销毁接口
 void dest_kvengine(void);
 
+#if ENABLE_FULL_PERSISTENCE
 // 初始化/销毁持久化+缓冲
 int kv_persist_init(const char* full_filename);
 void kv_persist_destroy();
+#endif
+
+#if ENABLE_INCR_PERSISTENCE
+// 指令初始化/销毁持久化+缓冲
+int kv_incr_persist_init(const char* full_filename);
+void kv_incr_persist_destroy();
+#endif
+
 
 #endif
 

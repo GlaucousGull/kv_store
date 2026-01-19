@@ -58,7 +58,7 @@ int set_event_recv(struct io_uring *ring, int sockfd,
 	
 	io_uring_prep_recv(sqe, sockfd, buf, len, flags);
 	memcpy(&sqe->user_data, &accept_info, sizeof(struct conn_info));
-
+	return 0;
 }
 
 
@@ -74,7 +74,7 @@ int set_event_send(struct io_uring *ring, int sockfd,
 	
 	io_uring_prep_send(sqe, sockfd, buf, len, flags);
 	memcpy(&sqe->user_data, &accept_info, sizeof(struct conn_info));
-
+	return 0;
 }
 
 
@@ -91,7 +91,7 @@ int set_event_accept(struct io_uring *ring, int sockfd, struct sockaddr *addr,
 	
 	io_uring_prep_accept(sqe, sockfd, (struct sockaddr*)addr, addrlen, flags);
 	memcpy(&sqe->user_data, &accept_info, sizeof(struct conn_info));
-
+	return 0;
 }
 
 

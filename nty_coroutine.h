@@ -15,7 +15,7 @@
 #define COROUTINE_RUNNING     2
 #define COROUTINE_SUSPEND     3
 
-#define COROUTINE_STACK_SIZE (1024*1024)
+#define COROUTINE_STACK_SIZE (10 * 1024*1024)
 
 typedef void (*nty_coroutine_func)(void *);
 

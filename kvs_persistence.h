@@ -21,7 +21,7 @@ public:
     // 纯虚函数声明（强制子类实现）
 
     // 打开文件写入流
-    virtual bool openWriteStream();
+    bool openWriteStream();
     // 打开文件读取流
     virtual bool openReadStream();
     // 写入文件流
@@ -60,7 +60,7 @@ public:
     using KVPersistence::KVPersistence;
 
     // 纯虚函数实现声明
-    bool openWriteStream() override;
+    bool openWriteStream();
     bool openReadStream() override;
     // 重写方法
     bool write(const std::string& key, const std::string& value, const std::string& unused) override;
@@ -91,13 +91,15 @@ public:
     using KVPersistence::KVPersistence;
 
     // 纯虚函数实现声明
-    bool openWriteStream() override;
+    bool openWriteStream();
     bool openReadStream() override;
     bool write(const std::string& command, const std::string& key, const std::string& value) override;
     bool read(std::function<void(const std::string&, const std::string&, const std::string&)> callback) override;
 
     // 增量模式特有方法声明
     bool appendCom(const std::string& command, const std::string& key, const std::string& value);
+
+    std::string getFilename() { return m_filename; }
 };
 
 #endif // KV_PERSISTENCE_H

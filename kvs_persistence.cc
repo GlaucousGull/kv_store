@@ -197,7 +197,12 @@ bool KVIncrPersistence::write(const std::string& command, const std::string& key
     std::string cmd_esc = escapeSpecialChars(command);
     std::string key_esc = escapeSpecialChars(key);
     std::string val_esc = escapeSpecialChars(value);
-    m_ofs << cmd_esc << ":" << key_esc << ":" << val_esc << std::endl;
+    if(m_filename == "") {
+        std::cout << "地址为空" << std::endl;
+    }
+    // 拼接增量指令
+    std::string line = cmd_esc + ":" + key_esc + ":" + val_esc;
+    m_ofs << line << std::endl;
 
     if (m_ofs.fail()) {
         throw std::runtime_error("增量模式写入指令失败：" + command + ":" + key + value);
@@ -214,16 +219,38 @@ bool KVIncrPersistence::read(std::function<void(const std::string&, const std::s
     size_t count = 0;
     while (std::getline(m_ifs, line)) {
         count++;
+        // 跳过空行/注释行
         if (line.empty() || line[0] == '#') continue;
+
         size_t first_sep = line.find(':');
-        size_t second_sep = line.find(':', first_sep + 1);
-        if (first_sep == std::string::npos || second_sep == std::string::npos) {
-            std::cerr << "增量模式：行格式错误" << count << "，跳过：" << line << std::endl;
+        // 至少要有一个冒号（cmd:key 或 cmd:key:value）
+        if (first_sep == std::string::npos) {
+            std::cerr << "增量模式：行格式错误（无冒号），行号" << count << "，跳过：" << line << std::endl;
             continue;
         }
+
+        // 提取cmd（不能为空）
         std::string cmd = unescapeSpecialChars(line.substr(0, first_sep));
-        std::string key = unescapeSpecialChars(line.substr(first_sep + 1, second_sep - first_sep - 1));
-        std::string value = unescapeSpecialChars(line.substr(second_sep + 1));
+        if (cmd.empty()) {
+            std::cerr << "增量模式：指令为空，行号" << count << "，跳过：" << line << std::endl;
+            continue;
+        }
+
+        // 找第二个冒号（允许不存在，此时value为空）
+        size_t second_sep = line.find(':', first_sep + 1);
+        std::string key, value;
+
+        if (second_sep == std::string::npos) {
+            // 只有一个冒号：cmd:key（如EXIST:key）
+            key = unescapeSpecialChars(line.substr(first_sep + 1));
+            value = ""; // 无value
+        } else {
+            // 有两个冒号：cmd:key:value（包括value为空的情况，如DEL:key:）
+            key = unescapeSpecialChars(line.substr(first_sep + 1, second_sep - first_sep - 1));
+            value = unescapeSpecialChars(line.substr(second_sep + 1));
+        }
+
+        // 传递有效数据到回调
         callback(cmd, key, value);
     }
     return true;

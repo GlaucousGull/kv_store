@@ -11,14 +11,23 @@
 // - `kvs_array.c` 定义 `global_array`
 // - `kvs_rbtree.c` 定义 `global_rbtree`
 
+#if ENABLE_FULL_PERSISTENCE
 // 全局持久化句柄
 KVPersistenceHandle g_kv_persist_handle;
+#endif
+
+#if ENABLE_INCR_PERSISTENCE
+// 全局指令持久化句柄
+KVPersistenceHandle g_kv_incr_persist_handle;
+#endif
+
 
 // 内存缓冲设计
-#define KV_BUFFER_THRESHOLD 100     // 缓冲阈值
+#define KV_BUFFER_THRESHOLD 10000     // 缓冲阈值
 int g_kv_opreator_count = 0;                      // 缓冲操作计数器
 pthread_mutex_t g_kv_mutex;         // 计数器锁
 
+#if ENABLE_FULL_PERSISTENCE
 int kv_persist_flush() {
     // 加锁前先检查锁是否可用
     int lock_ret = pthread_mutex_lock(&g_kv_mutex);
@@ -27,7 +36,7 @@ int kv_persist_flush() {
         return -1;
     }
 
-    printf("输出落盘\n");
+    // printf("输出落盘\n");
     int ret = -1;
     // 检查持久化句柄是否有效
     if (!g_kv_persist_handle) {
@@ -37,13 +46,12 @@ int kv_persist_flush() {
     }
 
     // 重新打开文件并清空文件内容
-    kv_persistence_close(g_kv_persist_handle);
-    if(kv_persistence_open_wirte(g_kv_persist_handle)) {
+    if(kv_persistence_open_write(g_kv_persist_handle)) {
         fprintf(stderr, "刷盘失败，文件重新打开异常（截断模式）\n");
         pthread_mutex_unlock(&g_kv_mutex);
         return -1;
     }
-    kv_persistence_open_wirte(g_kv_persist_handle);
+    kv_persistence_open_write(g_kv_persist_handle);
     #if ENABLE_ARRAY
     ret = kv_persistence_save_from_container(g_kv_persist_handle, &global_array);
     #elif ENABLE_RBTREE
@@ -55,18 +63,20 @@ int kv_persist_flush() {
     #endif
 
     // 打印刷盘结果
-    if (ret == 0) {
-        printf("刷盘成功：操作计数重置为0\n");
-        g_kv_opreator_count = 0;
-    } else {
-        printf("刷盘失败：持久化接口返回错误码=%d\n", ret);
-    }
+    // if (ret == 0) {
+    //     printf("刷盘成功：操作计数重置为0\n");
+    //     g_kv_opreator_count = 0;
+    // } else {
+    //     printf("刷盘失败：持久化接口返回错误码=%d\n", ret);
+    // }
 
     // ========== 必须释放锁 ==========
     pthread_mutex_unlock(&g_kv_mutex);
     return ret;
 }
+#endif
 
+#if ENABLE_FULL_PERSISTENCE
 // 信号处理函数
 void signal_int_hander(int sig) {
     if(sig != SIGINT) return;
@@ -77,15 +87,23 @@ void signal_int_hander(int sig) {
     fflush(stdout);
     exit(0);
 }
+#endif
 
-// 下面两个接口是整个项目通用的内存分配与释放的接口
-void *kvs_malloc(size_t size) {
-	return malloc(size);
-}
+#if ENABLE_INCR_PERSISTENCE
+// 信号处理函数
+void signal_int_hander_incr(int sig) {
+    if(sig != SIGINT) return;
 
-void kvs_free(void *ptr) {
-	free(ptr);
+    printf("退出信号传递，正在引导程序退出\n");
+    dest_kvengine();
+    exit(0);
 }
+#endif
+
+// 内存分配/释放由 kvs_alloc.c 提供，避免在多个翻译单元中重复定义符号。
+// 如果需要在头文件中声明，请在合适的头文件中添加：
+//   void *kvs_malloc(size_t size);
+//   void kvs_free(void *ptr);
 
 const char *command[] = {
     #if ENABLE_ARRAY
@@ -115,7 +133,7 @@ enum {
 
 	// rbtree
     #if ENABLE_RBTREE
-	KVS_CMD_RSET,
+	KVS_CMD_RSET = KVS_CMD_START,
 	KVS_CMD_RGET,
 	KVS_CMD_RDEL,
 	KVS_CMD_RMOD,
@@ -124,7 +142,7 @@ enum {
 
 	// hash
     #if ENABLE_HASH
-	KVS_CMD_HSET,
+	KVS_CMD_HSET = KVS_CMD_START,
 	KVS_CMD_HGET,
 	KVS_CMD_HDEL,
 	KVS_CMD_HMOD,
@@ -133,7 +151,7 @@ enum {
 
 	// skiplist
     #if ENABLE_SKIPLIST
-	KVS_CMD_SSET,
+	KVS_CMD_SSET = KVS_CMD_START,
 	KVS_CMD_SGET,
 	KVS_CMD_SDEL,
 	KVS_CMD_SMOD,
@@ -222,7 +240,7 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
 			}
 			key = tokens[1];
 			value = tokens[2];
-			printf("执行SET：key=%s, value=%s\n", key, value); // 调试打印
+			// printf("执行SET：key=%s, value=%s\n", key, value); // 调试打印
 			ret = kvs_array_set(&global_array ,key, value);
 			// 适配底层返回值：正确的映射关系！
 			if (ret < 0) { // 参数错误/内存失败/数组满
@@ -231,7 +249,14 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
 				length = sprintf(response, "OK\r\n");
 			} else { // ret==1，key已存在
 				length = sprintf(response, "EXIST\r\n");
-			} 
+			}
+            // ========== 新增：增量持久化条件编译 ==========
+            #if ENABLE_INCR_PERSISTENCE
+            // 仅开启增量模式时，才记录指令到增量文件
+            // printf("文件写入增量指令 cmd = %s, key = %s, vlaue = %s\n", tokens[0], tokens[1], tokens[2]);
+            // printf("对象地址为：%p\n", g_kv_incr_persist_handle);
+            kv_incr_persistrence_app(g_kv_incr_persist_handle, tokens[0], tokens[1], tokens[2]);
+            #endif
 			break;
 		}
 
@@ -248,6 +273,7 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
             } else {
                 length = sprintf(response, "%s\r\n", result);
             }
+            // GET指令无需记录增量（查询类指令）
             break;
 		}
 
@@ -267,6 +293,11 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
             } else {
                 length = sprintf(response, "NO EXIST\r\n");
             }
+            // ========== 新增：增量持久化条件编译 + 修复参数错误 ==========
+            #if ENABLE_INCR_PERSISTENCE
+            // DEL指令只有key，value传NULL（原代码传tokens[2]会越界）
+            kv_incr_persistrence_app(g_kv_incr_persist_handle, tokens[0], tokens[1], "");
+            #endif
             break;
 		}
 
@@ -286,6 +317,10 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
             } else {
                 length = sprintf(response, "NO EXIST\r\n");
             }
+            // ========== 新增：增量持久化条件编译 ==========
+            #if ENABLE_INCR_PERSISTENCE
+            kv_incr_persistrence_app(g_kv_incr_persist_handle, tokens[0], tokens[1], tokens[2]);
+            #endif
             break;
 		}
 
@@ -302,6 +337,7 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
             } else {
                 length = sprintf(response, "NO EXIST\r\n");
             }
+            // EXIST指令无需记录增量（查询类指令）
             break;
 		}
 #endif
@@ -329,6 +365,10 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
         } else if (ret == 0) {
             length = sprintf(response, "OK\r\n"); // 插入成功
         }
+        // ========== 新增：增量持久化条件编译 ==========
+        #if ENABLE_INCR_PERSISTENCE
+        kv_incr_persistrence_app(g_kv_incr_persist_handle, tokens[0], tokens[1], tokens[2]);
+        #endif
         break;
 	}
 
@@ -348,6 +388,7 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
         } else {
             length = sprintf(response, "%s\r\n", result); // 返回value
         }
+        // GET指令无需记录增量
         break;
 	}
 
@@ -371,6 +412,10 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
         } else if (ret == 0) {
             length = sprintf(response, "OK\r\n"); // 删除成功
         }
+        // ========== 新增：增量持久化条件编译 + 修复参数错误 ==========
+        #if ENABLE_INCR_PERSISTENCE
+        kv_incr_persistrence_app(g_kv_incr_persist_handle, tokens[0], tokens[1], "");
+        #endif
         break;
 	}
 
@@ -395,6 +440,10 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
         } else if (ret == 0) {
             length = sprintf(response, "OK\r\n"); // 修改成功
         }
+        // ========== 新增：增量持久化条件编译 ==========
+        #if ENABLE_INCR_PERSISTENCE
+        kv_incr_persistrence_app(g_kv_incr_persist_handle, tokens[0], tokens[1], tokens[2]);
+        #endif
         break;
 	}
 
@@ -414,11 +463,13 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
         } else {
             length = sprintf(response, "NO EXIST\r\n"); // key不存在/参数错
         }
+        // EXIST指令无需记录增量
         break;
 	}
 #endif
+
 #if ENABLE_HASH
-    // ========== RSET：哈希表SET操作 ==========
+    // ========== HSET：哈希表SET操作 ==========
     case KVS_CMD_HSET: {
         // SET需要3个参数（count>=3）+ 空指针检查
         if (count < 3 || tokens[1] == NULL || tokens[2] == NULL) {
@@ -440,10 +491,14 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
         } else if (ret == 0) {
             length = sprintf(response, "OK\r\n"); // 插入成功
         }
+        // ========== 新增：增量持久化条件编译 ==========
+        #if ENABLE_INCR_PERSISTENCE
+        kv_incr_persistrence_app(g_kv_incr_persist_handle, tokens[0], tokens[1], tokens[2]);
+        #endif
         break;
 	}
 
-    // ========== RGET：哈希表GET操作 ==========
+    // ========== HGET：哈希表GET操作 ==========
     case KVS_CMD_HGET: {
         // GET需要2个参数 + 空指针检查
         if (count < 2 || tokens[1] == NULL) {
@@ -459,10 +514,11 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
         } else {
             length = sprintf(response, "%s\r\n", result); // 返回value
         }
+        // GET指令无需记录增量
         break;
 	}
 
-    // ========== RDEL：哈希表DEL操作 ==========
+    // ========== HDEL：哈希表DEL操作 ==========
     case KVS_CMD_HDEL: {
         // DEL需要2个参数 + 空指针检查
         if (count < 2 || tokens[1] == NULL) {
@@ -482,10 +538,14 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
         } else if (ret == 0) {
             length = sprintf(response, "OK\r\n"); // 删除成功
         }
+        // ========== 新增：增量持久化条件编译 + 修复参数错误 ==========
+        #if ENABLE_INCR_PERSISTENCE
+        kv_incr_persistrence_app(g_kv_incr_persist_handle, tokens[0], tokens[1], "");
+        #endif
         break;
 	}
 
-    // ========== RMOD：哈希表MOD操作 ==========
+    // ========== HMOD：哈希表MOD操作 ==========
     case KVS_CMD_HMOD: {
         // MOD需要3个参数 + 空指针检查
         if (count < 3 || tokens[1] == NULL || tokens[2] == NULL) {
@@ -506,10 +566,14 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
         } else if (ret == 0) {
             length = sprintf(response, "OK\r\n"); // 修改成功
         }
+        // ========== 新增：增量持久化条件编译 ==========
+        #if ENABLE_INCR_PERSISTENCE
+        kv_incr_persistrence_app(g_kv_incr_persist_handle, tokens[0], tokens[1], tokens[2]);
+        #endif
         break;
 	}
 
-    // ========== REXIST：哈希表EXIST操作 ==========
+    // ========== HEXIST：哈希表EXIST操作 ==========
     case KVS_CMD_HEXIST: {
         // EXIST需要2个参数 + 空指针检查
         if (count < 2 || tokens[1] == NULL) {
@@ -525,9 +589,11 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
         } else {
             length = sprintf(response, "NO EXIST\r\n"); // key不存在/参数错
         }
+        // EXIST指令无需记录增量
         break;
 	}
 #endif
+
 #if ENABLE_SKIPLIST
     // ========== SSET：跳跃表SET操作 ==========
     case KVS_CMD_SSET: {
@@ -551,6 +617,10 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
         } else if (ret == 0) {
             length = sprintf(response, "OK\r\n"); // 插入成功
         }
+        // ========== 新增：增量持久化条件编译 ==========
+        #if ENABLE_INCR_PERSISTENCE
+        kv_incr_persistrence_app(g_kv_incr_persist_handle, tokens[0], tokens[1], tokens[2]);
+        #endif
         break;
 	}
 
@@ -570,6 +640,7 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
         } else {
             length = sprintf(response, "%s\r\n", result); // 返回value
         }
+        // GET指令无需记录增量
         break;
 	}
 
@@ -593,6 +664,10 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
         } else if (ret == 0) {
             length = sprintf(response, "OK\r\n"); // 删除成功
         }
+        // ========== 新增：增量持久化条件编译 + 修复参数错误 ==========
+        #if ENABLE_INCR_PERSISTENCE
+        kv_incr_persistrence_app(g_kv_incr_persist_handle, tokens[0], tokens[1], "");
+        #endif
         break;
 	}
 
@@ -617,6 +692,10 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
         } else if (ret == 0) {
             length = sprintf(response, "OK\r\n"); // 修改成功
         }
+        // ========== 新增：增量持久化条件编译 ==========
+        #if ENABLE_INCR_PERSISTENCE
+        kv_incr_persistrence_app(g_kv_incr_persist_handle, tokens[0], tokens[1], tokens[2]);
+        #endif
         break;
 	}
 
@@ -636,9 +715,11 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
         } else {
             length = sprintf(response, "NO EXIST\r\n"); // key不存在/参数错
         }
+        // EXIST指令无需记录增量
         break;
 	}
 #endif
+
         // 5. 处理未匹配的cmd（确保length赋值）
         default:
             length = sprintf(response, "UNSUPPORT CMD\r\n");
@@ -674,6 +755,7 @@ int kvs_protocol(char *msg, int length, char *response) {
 
     int ret = kvs_filter_protocol(tokens, count, response);
     
+    #if ENABLE_FULL_PERSISTENCE
     // 计数逻辑：只要协议处理成功（ret>0），就计数
     if(ret > 0) { 
         pthread_mutex_lock(&g_kv_mutex); // 加锁保护计数（避免多线程竞争）
@@ -681,7 +763,7 @@ int kvs_protocol(char *msg, int length, char *response) {
         pthread_mutex_unlock(&g_kv_mutex);
         
         // 新增日志：打印当前计数，便于调试
-        printf("当前操作计数：%d (阈值：%d)\n", current_count, KV_BUFFER_THRESHOLD);
+        // printf("当前操作计数：%d (阈值：%d)\n", current_count, KV_BUFFER_THRESHOLD);
         
         if(current_count >= KV_BUFFER_THRESHOLD) {
             int flush_ret = kv_persist_flush();
@@ -690,6 +772,7 @@ int kvs_protocol(char *msg, int length, char *response) {
             }
         }
     }
+    #endif
     return ret;
 }
 
@@ -730,6 +813,7 @@ void dest_kvengine(void) {
     pthread_mutex_destroy(&g_kv_mutex);
 }
 
+#if ENABLE_FULL_PERSISTENCE
 int kv_persist_init(const char* full_filename) {
     if(g_kv_persist_handle) {
         fprintf(stderr, "全量持久化句柄已初始化\n");
@@ -746,16 +830,34 @@ int kv_persist_init(const char* full_filename) {
         fprintf(stderr, "警告，初始化打开读文件流失败\n");
     }
 
-    // 从文件中读取数据，同步到容器中
+    // 从文件中读取数据，同步到已启用的容器中
+#if ENABLE_ARRAY
     if(kv_persistence_load_to_container(g_kv_persist_handle, &global_array)) {
         fprintf(stderr, "从文件中加载数据到容器失败\n");
     }
+#elif ENABLE_RBTREE
+    if(kv_persistence_load_to_container(g_kv_persist_handle, &global_rbtree)) {
+        fprintf(stderr, "从文件中加载数据到容器失败\n");
+    }
+#elif ENABLE_HASH
+    if(kv_persistence_load_to_container(g_kv_persist_handle, &global_hash)) {
+        fprintf(stderr, "从文件中加载数据到容器失败\n");
+    }
+#elif ENABLE_SKIPLIST
+    if(kv_persistence_load_to_container(g_kv_persist_handle, &global_skiplist)) {
+        fprintf(stderr, "从文件中加载数据到容器失败\n");
+    }
+#else
+    (void)g_kv_persist_handle; // no container enabled
+#endif
     // 注册信号处理
     signal(SIGINT, signal_int_hander);
 
     return 0;
 }
+#endif
 
+#if ENABLE_FULL_PERSISTENCE
 void kv_persist_destroy() {
     if(!g_kv_persist_handle) {
         fprintf(stderr, "句柄为空，无法销毁");
@@ -763,6 +865,63 @@ void kv_persist_destroy() {
 
     kv_persistence_destroy(g_kv_persist_handle);
 }
+#endif
+
+#if ENABLE_INCR_PERSISTENCE
+int kv_incr_persist_init(const char* incr_filename) {
+    if(g_kv_incr_persist_handle) {
+        fprintf(stderr, "增量持久化句柄已初始化\n");
+        return -1;
+    }
+    g_kv_incr_persist_handle = kv_Ipersistence_create(incr_filename);
+    if(!g_kv_incr_persist_handle) {
+        fprintf(stderr, "增量持久化句柄创建失败\n");
+        return -1;
+    }
+
+    // printf("对象地址为: %p\n", g_kv_incr_persist_handle);
+    // 默认打开读文件流
+    if(kv_Ipersistence_open_read(g_kv_incr_persist_handle)) {
+        fprintf(stderr, "警告，初始化打开读文件流失败\n");
+    }
+
+    // 从文件中读取数据，同步到已启用的容器中
+#if ENABLE_ARRAY
+    if(kv_Ipersistence_load_to_container(g_kv_incr_persist_handle, &global_array)) {
+        fprintf(stderr, "从文件中加载数据到容器失败\n");
+    }
+#elif ENABLE_RBTREE
+    if(kv_Ipersistence_load_to_container(g_kv_incr_persist_handle, &global_rbtree)) {
+        fprintf(stderr, "从文件中加载数据到容器失败\n");
+    }
+#elif ENABLE_HASH
+    if(kv_Ipersistence_load_to_container(g_kv_incr_persist_handle, &global_hash)) {
+        fprintf(stderr, "从文件中加载数据到容器失败\n");
+    }
+#elif ENABLE_SKIPLIST
+    if(kv_Ipersistence_load_to_container(g_kv_incr_persist_handle, &global_skiplist)) {
+        fprintf(stderr, "从文件中加载数据到容器失败\n");
+    }
+#else
+    (void)g_kv_incr_persist_handle; // no container enabled
+#endif
+    // 注册信号处理
+    signal(SIGINT, signal_int_hander_incr);
+
+    return 0;
+}
+#endif
+
+#if ENABLE_INCR_PERSISTENCE
+void kv_incr_persist_destroy() {
+    if(!g_kv_incr_persist_handle) {
+        fprintf(stderr, "句柄为空，无法销毁");
+    }
+
+    kv_persistence_destroy(g_kv_incr_persist_handle);
+}
+#endif
+
 
 void kv_printf(const char* key, const char* value, void* arg) {
     printf("key --> %s    value --> %s\n", key, value);
@@ -775,12 +934,29 @@ int main(int argc, char *argv[]) {
 	int port = atoi(argv[1]);
 
 	init_kvengine();
-    kv_persist_init("/home/shi/c_code/kv_store/kvFullTest.txt");
+    #if ENABLE_FULL_PERSISTENCE
+    kv_persist_init(".kvFullTest.txt");
+    #endif
+    #if ENABLE_INCR_PERSISTENCE
+    if(kv_incr_persist_init("./kvIncrTest.txt")) {
+        printf("增量持久化句柄初始化失败");
+    }
+    #endif
 
-    // 打印容器数据
-    kvs_container_foreach((kvs_container_t*)&global_array, kv_printf, NULL);
+    // 打印容器数据（根据启用的容器类型选择全局容器）
+// #if ENABLE_ARRAY
+//     kvs_container_foreach((kvs_container_t*)&global_array, kv_printf, NULL);
+// #elif ENABLE_RBTREE
+//     kvs_container_foreach((kvs_container_t*)&global_rbtree, kv_printf, NULL);
+// #elif ENABLE_HASH
+//     kvs_container_foreach((kvs_container_t*)&global_hash, kv_printf, NULL);
+// #elif ENABLE_SKIPLIST
+//     kvs_container_foreach((kvs_container_t*)&global_skiplist, kv_printf, NULL);
+// #else
+//     // no container enabled
+// #endif
 	
-	
+
 #if (NETWORK_SELECT == NETWORK_REACTOR)
 	reactor_start(port, kvs_protocol);  //
 #elif (NETWORK_SELECT == NETWORK_URING)
@@ -790,7 +966,12 @@ int main(int argc, char *argv[]) {
 #endif
 
 	dest_kvengine();
+    #if ENABLE_FULL_PERSISTENCE
     kv_persist_destroy();
+    #endif
+    #if ENABLE_INCR_PERSISTENCE
+    kv_incr_persist_destroy();
+    #endif
 }
 
 
