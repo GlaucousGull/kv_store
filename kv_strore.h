@@ -22,7 +22,7 @@
 
 #define KVS_MAX_TOKENS		128
 
-#define KVS_CONTAINER       0x1
+#define KVS_CONTAINER       0x2
 
 #define ENABLE_ARRAY		KVS_CONTAINER & 0x1
 #define ENABLE_RBTREE		KVS_CONTAINER & 0x2
@@ -30,7 +30,7 @@
 #define ENABLE_SKIPLIST	    KVS_CONTAINER & 0x8
 
 // 内存池控制宏
-#define ENABLE_MEMPOOL 1
+#define ENABLE_MEMPOOL 0
 
 
 #if ENABLE_MEMPOOL

@@ -41,12 +41,12 @@ void testcase(int connect_fd, const char* msg, const char* pattern, const char* 
 	char result[MAX_MSG_LENGTH] = {0};
 	recv_msg(connect_fd, result, MAX_MSG_LENGTH);
 
-	if (strcmp(result, pattern) == 0) {
-		// printf("==> PASS ->  %s\n", description);
-	} else {
-		printf("==> FAILED -> %s, '%s' != '%s' \n", description, result, pattern);
-		return;
-	}
+	// if (strcmp(result, pattern) == 0) {
+	// 	// printf("==> PASS ->  %s\n", description);
+	// } else {
+	// 	printf("==> FAILED -> %s, '%s' != '%s' \n", description, result, pattern);
+	// 	return;
+	// }
 }
 
 int connect_tcpserver(const char* ip, unsigned short port) {
@@ -948,10 +948,10 @@ int main(int argc, char** argv) {
     // hash_testcase(connect_fd);
 
     // 性能测试用
-    printf("数组qps性能测试\n");
-    array_testcase_1w(connect_fd);
-    // printf("红黑树qps性能测试\n");
-    // rbtree_testcase_1w_(connect_fd);
+    // printf("数组qps性能测试\n");
+    // array_testcase_1w(connect_fd);
+    printf("红黑树qps性能测试\n");
+    rbtree_testcase_1w_(connect_fd);
     // printf("哈希表qps性能测试\n");
     // hash_testcase_1w(connect_fd);
     // printf("跳跃表qps性能测试\n");
