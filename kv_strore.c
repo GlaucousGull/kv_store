@@ -1,11 +1,23 @@
 
 
 
-
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#define _XOPEN_SOURCE
 #include "kv_strore.h"
 #include "kvs_persistence_c.h"
+#include "kvs_alloc.h"
 #include <pthread.h>
 #include <signal.h>
+#include <unistd.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <fcntl.h>
+#include <wait.h>
+
+const char* g_full_filename =  "./kvFullTest.txt";
+const char* g_incr_filename =  "./kvIncrTest.txt";
 
 // 全局实例由各模块单独定义：
 // - `kvs_array.c` 定义 `global_array`
@@ -28,39 +40,76 @@ int g_kv_opreator_count = 0;                      // 缓冲操作计数器
 pthread_mutex_t g_kv_mutex;         // 计数器锁
 
 #if ENABLE_FULL_PERSISTENCE
-int kv_persist_flush() {
-    // 加锁前先检查锁是否可用
-    int lock_ret = pthread_mutex_lock(&g_kv_mutex);
-    if (lock_ret != 0) {
-        printf("刷盘失败：互斥锁加锁失败，错误码=%d\n", lock_ret);
-        return -1;
+// 信号处理函数
+static void sigchld_handler(int sig) {
+    // 屏蔽未使用参数的警告
+    (void)sig;
+    // 循环+WNOHANG：批量回收所有已退出的子进程，不阻塞
+    pid_t pid;
+    // waitpid返回值>0表示回收了一个子进程，=0表示无已退出子进程，=-1表示无更多子进程
+    while ((pid = waitpid(-1, NULL, WNOHANG)) > 0) {
+        // 可选：打印回收日志（注意：信号处理函数中printf不是100%异步安全，建议仅调试用）
+        // fprintf(stderr, "回收刷盘子进程，PID=%d\n", pid);
     }
+}
 
+//
+void kv_flush_sigchld_init() {
+    struct sigaction sa;
+    // 清空信号屏蔽集
+    sigemptyset(&sa.sa_mask);
+    sa.sa_handler = sigchld_handler;
+    // 保持原有flags（适配网络协程，避免系统调用中断）
+    sa.sa_flags = SA_RESTART | SA_NOCLDSTOP;
+    // 注册SIGCHLD信号
+    if (sigaction(SIGCHLD, &sa, NULL) == -1) {
+        perror("sigaction注册失败");
+    }
+}
+
+int kv_persist_flush() {
     // printf("输出落盘\n");
     int ret = -1;
     // 检查持久化句柄是否有效
     if (!g_kv_persist_handle) {
         printf("刷盘失败：持久化句柄为空\n");
-        pthread_mutex_unlock(&g_kv_mutex); // 必须释放锁！
         return -1;
     }
 
+    if (pthread_mutex_lock(&g_kv_mutex) != 0) {
+        perror("pthread_mutex_lock failed");
+        return -1;
+    }
+    pid_t pid = fork();
     // 重新打开文件并清空文件内容
-    if(kv_persistence_open_write(g_kv_persist_handle)) {
-        fprintf(stderr, "刷盘失败，文件重新打开异常（截断模式）\n");
+    if(pid == 0) {
+        kv_persistence_open_write(g_kv_persist_handle);
+        #if ENABLE_ARRAY
+        ret = kv_persistence_save_from_container(g_kv_persist_handle, &global_array);
+        #elif ENABLE_RBTREE
+        ret = kv_persistence_save_from_container(g_kv_persist_handle, &global_rbtree);
+        #elif ENABLE_HASH
+        ret = kv_persistence_save_from_container(g_kv_persist_handle, &global_hash);
+        #elif ENABLE_SKIPLIST
+        ret = kv_persistence_save_from_container(g_kv_persist_handle, &global_skiplist);
+        #endif
+        if(ret == 0) {
+            _exit(0);
+        }else {
+            _exit(1);
+        }
+    } else if (pid < 0) {
+        perror("fork fail");
         pthread_mutex_unlock(&g_kv_mutex);
         return -1;
     }
-    kv_persistence_open_write(g_kv_persist_handle);
-    #if ENABLE_ARRAY
-    ret = kv_persistence_save_from_container(g_kv_persist_handle, &global_array);
-    #elif ENABLE_RBTREE
-    ret = kv_persistence_save_from_container(g_kv_persist_handle, &global_rbtree);
-    #elif ENABLE_HASH
-    ret = kv_persistence_save_from_container(g_kv_persist_handle, &global_hash);
-    #elif ENABLE_SKIPLIST
-    ret = kv_persistence_save_from_container(g_kv_persist_handle, &global_skiplist);
-    #endif
+
+    /* parent process: 已成功 fork 子进程，重置计数并释放锁 */
+    if (pid > 0) {
+        g_kv_opreator_count = 0;
+        pthread_mutex_unlock(&g_kv_mutex);
+        ret = 0; // 父进程将返回成功（实际写入由子进程完成）
+    }
 
     // 打印刷盘结果
     // if (ret == 0) {
@@ -70,8 +119,6 @@ int kv_persist_flush() {
     //     printf("刷盘失败：持久化接口返回错误码=%d\n", ret);
     // }
 
-    // ========== 必须释放锁 ==========
-    pthread_mutex_unlock(&g_kv_mutex);
     return ret;
 }
 #endif
@@ -781,6 +828,7 @@ int init_kvengine(void) {
     printf("引擎启动\n");
     pthread_mutex_init(&g_kv_mutex, NULL);
 
+
 #if ENABLE_ARRAY
 	memset(&global_array, 0, sizeof(kvs_array_t));
 	kvs_array_create(&global_array);
@@ -851,6 +899,7 @@ int kv_persist_init(const char* full_filename) {
     (void)g_kv_persist_handle; // no container enabled
 #endif
     // 注册信号处理
+    kv_flush_sigchld_init(); // 注册 SIGCHLD，用于回收刷盘子进程
     signal(SIGINT, signal_int_hander);
 
     return 0;
@@ -931,14 +980,27 @@ int main(int argc, char *argv[]) {
 
 	if (argc != 2) return -1;
 
+    printf("程序就绪，任意键继续\n");
+    getchar();
+
+    // 初始化内存池
+    #if ENABLE_MEMPOOL
+        global_mempool = KVS_L2_ALLOC_GET(16, 2, 4);
+        if(!global_mempool) {
+            printf("全局内存池为空\n");
+        }else {
+            printf("全局内存池成功%p\n", global_mempool);
+        }
+    #endif
+
 	int port = atoi(argv[1]);
 
 	init_kvengine();
     #if ENABLE_FULL_PERSISTENCE
-    kv_persist_init(".kvFullTest.txt");
+    kv_persist_init(g_full_filename);
     #endif
     #if ENABLE_INCR_PERSISTENCE
-    if(kv_incr_persist_init("./kvIncrTest.txt")) {
+    if(kv_incr_persist_init(g_incr_filename)) {
         printf("增量持久化句柄初始化失败");
     }
     #endif
@@ -966,12 +1028,16 @@ int main(int argc, char *argv[]) {
 #endif
 
 	dest_kvengine();
-    #if ENABLE_FULL_PERSISTENCE
+#if ENABLE_FULL_PERSISTENCE
     kv_persist_destroy();
     #endif
-    #if ENABLE_INCR_PERSISTENCE
+#if ENABLE_INCR_PERSISTENCE
     kv_incr_persist_destroy();
-    #endif
+#endif
+
+#if ENABLE_MEMPOOL
+    kvs_l2_alloc_destroy(global_mempool);
+#endif
 }
 
 

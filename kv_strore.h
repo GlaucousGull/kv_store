@@ -22,17 +22,33 @@
 
 #define KVS_MAX_TOKENS		128
 
-#define KVS_CONTAINER       0x2
+#define KVS_CONTAINER       0x1
 
 #define ENABLE_ARRAY		KVS_CONTAINER & 0x1
 #define ENABLE_RBTREE		KVS_CONTAINER & 0x2
 #define ENABLE_HASH			KVS_CONTAINER & 0x4
 #define ENABLE_SKIPLIST	    KVS_CONTAINER & 0x8
 
-// kv对内存获取方法
-void *kvs_malloc(size_t size);
-// kv对内存释放方法
-void kvs_free(void *ptr);
+// 内存池控制宏
+#define ENABLE_MEMPOOL 1
+
+
+#if ENABLE_MEMPOOL
+
+#include "kvs_alloc.h"
+
+#else
+
+// kv对内存获取方法（头文件内联实现，避免多重定义）
+static inline void *kvs_malloc(size_t size) {
+    return malloc(size);
+}
+// kv对内存释放方法（头文件内联实现，避免多重定义）
+static inline void kvs_free(void *ptr) {
+    free(ptr);
+}
+
+#endif
 
 typedef int (*msg_handler)(char *msg, int length, char *response);
 

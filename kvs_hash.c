@@ -38,16 +38,16 @@ static uint32_t ht_hash(const char *key) {
 static ht_node_t *ht_create_node(const char *key, const char *value) {
     if (key == NULL || value == NULL) return NULL;
     
-    ht_node_t *node = (ht_node_t *)malloc(sizeof(ht_node_t));
+    ht_node_t *node = (ht_node_t *)kvs_malloc(sizeof(ht_node_t));
     if (node == NULL) return NULL;
     
     // 动态拷贝key/value，避免外部内存释放导致问题
-    node->key = (char *)malloc(strlen(key) + 1);
-    node->value = (char *)malloc(strlen(value) + 1);
+    node->key = (char *)kvs_malloc(strlen(key) + 1);
+    node->value = (char *)kvs_malloc(strlen(value) + 1);
     if (node->key == NULL || node->value == NULL) {
-        free(node->key);
-        free(node->value);
-        free(node);
+        kvs_free(node->key);
+        kvs_free(node->value);
+        kvs_free(node);
         return NULL;
     }
     strcpy(node->key, key);
@@ -61,11 +61,11 @@ static ht_node_t *ht_create_node(const char *key, const char *value) {
  * @brief 释放单个哈希节点（内部）
  * @param node 节点指针
  */
-static void ht_free_node(ht_node_t *node) {
+static void ht_kvs_free_node(ht_node_t *node) {
     if (node == NULL) return;
-    free(node->key);
-    free(node->value);
-    free(node);
+    kvs_free(node->key);
+    kvs_free(node->value);
+    kvs_free(node);
 }
 
 /**
@@ -102,7 +102,7 @@ static int ht_rehash(kvs_htable_t *inst) {
     }
 
     // 4. 释放旧桶数组，更新哈希表信息
-    free(old_buckets);
+    kvs_free(old_buckets);
     inst->buckets = new_buckets;
     inst->bucket_count = new_bucket_count;
 
@@ -162,13 +162,13 @@ void kvs_hash_destory(kvs_htable_t *inst) {
         ht_node_t *curr = inst->buckets[i];
         while (curr != NULL) {
             ht_node_t *next = curr->next;
-            ht_free_node(curr);
+            ht_kvs_free_node(curr);
             curr = next;
         }
     }
 
     // 2. 释放桶数组
-    free(inst->buckets);
+    kvs_free(inst->buckets);
     
     // 3. 重置实例状态
     inst->buckets = NULL;
@@ -211,7 +211,7 @@ int kvs_hash_set(kvs_htable_t *inst, char *key, char *value) {
     if (ht_check_load_factor(inst) != 0) {
         // 重哈希失败，回滚（删除刚插入的节点）
         inst->buckets[idx] = new_node->next;
-        ht_free_node(new_node);
+        ht_kvs_free_node(new_node);
         inst->node_count--;
         return -1;
     }
@@ -237,7 +237,7 @@ char* kvs_hash_get(kvs_htable_t *inst, char *key) {
     ht_node_t *curr = inst->buckets[idx];
     while (curr != NULL) {
         if (strcmp(curr->key, key) == 0) {
-            return curr->value; // 返回value（注意：不要free，由哈希表管理）
+            return curr->value; // 返回value（注意：不要kvs_free，由哈希表管理）
         }
         curr = curr->next;
     }
@@ -272,7 +272,7 @@ int kvs_hash_del(kvs_htable_t *inst, char *key) {
                 // 中间/尾节点
                 prev->next = curr->next;
             }
-            ht_free_node(curr);
+            ht_kvs_free_node(curr);
             inst->node_count--; // 更新节点数
             return 0; // 删除成功
         }

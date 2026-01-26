@@ -51,7 +51,7 @@ static inline void rb_init_root(rb_root_t *root) {
  */
 static inline rb_node_t* rb_create_node(const char *key, const char *value) {
     // 内存分配
-    rb_node_t *node = (rb_node_t*)malloc(sizeof(rb_node_t));
+    rb_node_t *node = (rb_node_t*)kvs_malloc(sizeof(rb_node_t));
     if (!node) {
         return NULL;  // 内存分配失败
     }
@@ -570,7 +570,7 @@ static int rb_delete(rb_root_t *root, const char *key) {
     }
 
     // 4. 释放被删除节点的内存
-    free(z);
+    kvs_free(z);
 
     // 5. 仅当被删除节点是黑色时，需要修复平衡
     if (y_original_color == RB_BLACK) {
@@ -598,7 +598,7 @@ static void rb_free_nodes(rb_node_t *node) {
     // 2. 递归释放右子树
     rb_free_nodes(node->right);
     // 3. 释放当前节点
-    free(node);
+    kvs_free(node);
 }
 
 /**

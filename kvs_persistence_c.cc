@@ -111,6 +111,7 @@ KVError kv_persistence_save_from_container(KVPersistenceHandle handle, kvs_conta
             KVFullPersistence* p = static_cast<KVFullPersistence*>(arg);
             p->write(std::string(key), std::string(value));
         }, handle);
+        // printf("刷盘函数\n");
         return KV_SUCCESS;
     } catch (std::runtime_error& e) {
         fprintf(stderr, "刷盘失败 %s\n", e.what());

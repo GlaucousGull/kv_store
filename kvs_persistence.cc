@@ -132,6 +132,7 @@ bool KVFullPersistence::write(const std::string& key, const std::string& value) 
     std::string value_esc = escapeSpecialChars(value);
 
     m_ofs << key_esc << ":" << value_esc << std::endl;
+    // std::cout << "写入成功，写入写文件" << m_filename << "  key: " << key_esc << "  value: " << value_esc << std::endl;
 
     if(m_ofs.fail()) {
         throw std::runtime_error("全量模式写入KV失败:" + key);
