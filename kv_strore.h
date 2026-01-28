@@ -30,7 +30,7 @@
 #define ENABLE_SKIPLIST	    KVS_CONTAINER & 0x8
 
 // 内存池控制宏
-#define ENABLE_MEMPOOL 0
+#define ENABLE_MEMPOOL 1
 
 
 #if ENABLE_MEMPOOL

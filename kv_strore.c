@@ -154,16 +154,16 @@ void signal_int_hander_incr(int sig) {
 
 const char *command[] = {
     #if ENABLE_ARRAY
-	"SET", "GET", "DEL", "MOD", "EXIST",
+	"SET", "DEL", "MOD",
     #endif
     #if ENABLE_RBTREE
-	"RSET", "RGET", "RDEL", "RMOD", "REXIST",
+	"RSET", "RDEL", "RMOD",
     #endif
     #if ENABLE_HASH
-	"HSET", "HGET", "HDEL", "HMOD", "HEXIST",
+	"HSET", "HDEL", "HMOD",
     #endif
     #if ENABLE_SKIPLIST
-    "SSET", "SGET", "SDEL", "SMOD", "SEXIST"
+    "SSET", "SDEL", "SMOD",
     #endif
 };
 
@@ -172,37 +172,29 @@ enum {
 	// array
     #if ENABLE_ARRAY
 	KVS_CMD_SET = KVS_CMD_START,
-	KVS_CMD_GET,
 	KVS_CMD_DEL,
 	KVS_CMD_MOD,
-	KVS_CMD_EXIST,
     #endif
 
 	// rbtree
     #if ENABLE_RBTREE
 	KVS_CMD_RSET = KVS_CMD_START,
-	KVS_CMD_RGET,
 	KVS_CMD_RDEL,
 	KVS_CMD_RMOD,
-	KVS_CMD_REXIST,
     #endif
 
 	// hash
     #if ENABLE_HASH
 	KVS_CMD_HSET = KVS_CMD_START,
-	KVS_CMD_HGET,
 	KVS_CMD_HDEL,
 	KVS_CMD_HMOD,
-	KVS_CMD_HEXIST,
     #endif
 
 	// skiplist
     #if ENABLE_SKIPLIST
 	KVS_CMD_SSET = KVS_CMD_START,
-	KVS_CMD_SGET,
 	KVS_CMD_SDEL,
 	KVS_CMD_SMOD,
-	KVS_CMD_SEXIST,
     #endif
 	
 	KVS_CMD_COUNT,
@@ -215,7 +207,7 @@ const char *response[] = {
 };
 
 
-// 最终正确的kvs_split_token（复制替换你的版本）
+// 最终正确的kvs_split_token
 int kvs_split_token(char *msg, char *tokens[]) {
     if (msg == NULL || tokens == NULL) return -1;
 
@@ -419,26 +411,6 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
         break;
 	}
 
-    // ========== RGET：红黑树GET操作 ==========
-    case KVS_CMD_RGET: {
-        // GET需要2个参数 + 空指针检查
-        if (count < 2 || tokens[1] == NULL) {
-            length = sprintf(response, "PARAM ERROR: GET需要Key\r\n");
-            break;
-        }
-        key = tokens[1];
-        char *result = kvs_rbtree_get(&global_rbtree, key);
-        
-        // 匹配返回值：找到/未找到
-        if (result == NULL) {
-            length = sprintf(response, "NO EXIST\r\n"); // key不存在
-        } else {
-            length = sprintf(response, "%s\r\n", result); // 返回value
-        }
-        // GET指令无需记录增量
-        break;
-	}
-
     // ========== RDEL：红黑树DEL操作 ==========
     case KVS_CMD_RDEL: {
         // DEL需要2个参数 + 空指针检查
@@ -494,25 +466,6 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
         break;
 	}
 
-    // ========== REXIST：红黑树EXIST操作 ==========
-    case KVS_CMD_REXIST: {
-        // EXIST需要2个参数 + 空指针检查
-        if (count < 2 || tokens[1] == NULL) {
-            length = sprintf(response, "PARAM ERROR: EXIST需要Key\r\n");
-            break;
-        }
-        key = tokens[1];
-        ret = kvs_rbtree_exist(&global_rbtree ,key);
-        
-        // 匹配返回值：存在/不存在
-        if (ret == 0) {
-            length = sprintf(response, "EXIST\r\n"); // key存在
-        } else {
-            length = sprintf(response, "NO EXIST\r\n"); // key不存在/参数错
-        }
-        // EXIST指令无需记录增量
-        break;
-	}
 #endif
 
 #if ENABLE_HASH
@@ -802,6 +755,10 @@ int kvs_protocol(char *msg, int length, char *response) {
 
     int ret = kvs_filter_protocol(tokens, count, response);
     
+    if(ret > 0) {
+        ntyco_sync_send(msg, length);
+    }
+
     #if ENABLE_FULL_PERSISTENCE
     // 计数逻辑：只要协议处理成功（ret>0），就计数
     if(ret > 0) { 
@@ -980,18 +937,20 @@ int main(int argc, char *argv[]) {
 
 	if (argc != 2) return -1;
 
-    printf("程序就绪，任意键继续\n");
-    getchar();
-
     // 初始化内存池
     #if ENABLE_MEMPOOL
         global_mempool = KVS_L2_ALLOC_GET(16, 2, 4);
-        if(!global_mempool) {
-            printf("全局内存池为空\n");
-        }else {
-            printf("全局内存池成功%p\n", global_mempool);
-        }
+        // if(!global_mempool) {
+        //     printf("全局内存池为空\n");
+        // }else {
+        //     printf("全局内存池成功%p\n", global_mempool);
+        // }
     #endif
+
+    // 连接读服
+    char* read_ip = "192.168.232.137";
+    uint32_t read_port = 2000;
+    ntyco_sync_init(read_ip, read_port, 3, 3);
 
 	int port = atoi(argv[1]);
 

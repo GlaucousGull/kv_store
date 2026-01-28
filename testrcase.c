@@ -928,6 +928,73 @@ void full_feature_hash_test(int connect_fd) {
     printf("\n===== 哈希表全量功能测试完成 =====\n");
 }
 
+// 多点服务测试
+void test_multi_point_service(int write_connfd, int read_connfd) {
+    // 测试循环次数（和rbtree测试保持1w次，可按需调整）
+    int count = 10000;
+    int i = 0;
+
+    // 计时开始（同款gettimeofday，和rbtree测试一致）
+    struct timeval tv_begin;
+    gettimeofday(&tv_begin, NULL);
+
+    // 批量循环执行测试用例：写服写操作 → 读服读验证 + 架构规则校验
+    for (i = 0; i < count; i++) {
+        /************************ 写服：执行所有写/修改/删除指令（主写从读-写服职责） ************************/
+        testcase(write_connfd, "RSET Teacher King", "OK\r\n", "MASTER-SET");
+        testcase(write_connfd, "RMOD Teacher Darren", "OK\r\n", "MASTER-MOD");
+        testcase(write_connfd, "REXIST Teacher", "EXIST\r\n", "MASTER-EXIST");
+        testcase(write_connfd, "RDEL Teacher", "OK\r\n", "MASTER-DEL");
+        testcase(write_connfd, "RDEL Teacher", "NO EXIST\r\n", "MASTER-DEL-NOTEXIST");
+
+        /************************ 读服：执行读/存在性校验（主写从读-读服职责）+ 验证主从同步 ************************/
+        testcase(read_connfd, "RGET Teacher", "NO EXIST\r\n", "SLAVE-GET-AFTER-DEL"); // 匹配写服DEL后的结果
+        testcase(read_connfd, "REXIST Teacher", "NO EXIST\r\n", "SLAVE-EXIST-AFTER-DEL");
+        testcase(read_connfd, "RSET Teacher King", "NO EXIST\r\n", "SLAVE-REFUSE-SET"); // 读服拒绝写指令（架构规则）
+        testcase(read_connfd, "RMOD Teacher Darren", "NO EXIST\r\n", "SLAVE-REFUSE-MOD"); // 读服拒绝修改指令
+
+        /************************ 二次写服写操作 → 读服再次验证同步（核心同步校验） ************************/
+        testcase(write_connfd, "RSET Teacher King", "OK\r\n", "MASTER-SET-AGAIN");
+        testcase(read_connfd, "RGET Teacher", "King\r\n", "SLAVE-GET-SYNC"); // 验证读服同步到写服最新数据
+        testcase(read_connfd, "REXIST Teacher", "EXIST\r\n", "SLAVE-EXIST-SYNC");
+    }
+
+    // 计时结束（同款逻辑）
+    struct timeval tv_end;
+    gettimeofday(&tv_end, NULL);
+
+    // 计算耗时和QPS（总指令数：单次循环14条 * 10000次 = 140000条，和rbtree测试QPS公式一致）
+    int time_used = TIME_SUB_MS(tv_end, tv_begin); // 耗时(ms)
+    int total_cmd = 14 * count; // 总执行指令数：单次循环14个testcase
+    printf("multi point service testcase --> time_used: %dms, qps: %d\n", 
+           time_used, total_cmd * 1000 / time_used);
+}
+
+int main() {
+    // 连接读
+    char read_ip[] = "192.168.232.140";
+    uint16_t read_port = 2000;
+    int read_fd = connect_tcpserver(read_ip, read_port);
+    if(read_fd == -1) {
+        printf("connect fail\n");
+        return -1;
+    }
+    // 连接写
+    char write_ip[] = "192.168.232.137";
+    uint16_t write_port = 2000;
+    int write_fd = connect_tcpserver(write_ip, write_port);
+    if(write_fd == -1) {
+        printf("connect fail\n");
+        return -1;
+    }
+
+    printf("两点服务测试开始\n");
+    test_multi_point_service(read_fd, write_fd);
+    printf("两点服务测试结束\n");
+    return 0;
+}
+
+#if 0
 int main(int argc, char** argv) {
     if(argc != 3) {
         printf("arg error\n");
@@ -941,6 +1008,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+
     // 验证测试用
     // array_testcase(connect_fd);
     // rbtree_testcase(connect_fd);
@@ -950,8 +1018,8 @@ int main(int argc, char** argv) {
     // 性能测试用
     // printf("数组qps性能测试\n");
     // array_testcase_1w(connect_fd);
-    printf("红黑树qps性能测试\n");
-    rbtree_testcase_1w_(connect_fd);
+    // printf("红黑树qps性能测试\n");
+    // rbtree_testcase_1w_(connect_fd);
     // printf("哈希表qps性能测试\n");
     // hash_testcase_1w(connect_fd);
     // printf("跳跃表qps性能测试\n");
@@ -980,3 +1048,4 @@ int main(int argc, char** argv) {
 
     printf("\n===== 所有测试用例执行完成 =====\n");
 }
+#endif

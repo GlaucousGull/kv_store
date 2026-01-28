@@ -4,6 +4,10 @@
 #include <unistd.h>  // 用于close/recv/send
 #include <fcntl.h>   // 新增：设置非阻塞需要
 #include <errno.h>   // 新增：处理EAGAIN错误
+#include <pthread.h>
+#include <netinet/tcp.h>
+#include <arpa/inet.h>
+#include <sys/select.h>
 
 // 全局调度器
 static nty_schedule_t *nty_schedule = NULL;
@@ -16,6 +20,232 @@ static msg_handler kvs_handler;
 typedef struct {
     int cli_fd;  // 客户端fd
 } reader_arg_t;
+
+
+// 1. 网络层内部静态全局变量（仅网络层可见，业务层无法访问，彻底解耦）
+static int g_sync_fd = -1;          // 主从长连接fd（仅网络层操作）
+static char g_slave_ip[32] = {0};   // 读服IP（内部配置）
+static uint16_t g_slave_port = 0;   // 读服端口（内部配置）
+static int g_conn_timeout = 3;      // 连接超时时间（秒）
+static int g_reconn_interval = 3;   // 重连间隔（秒）
+
+// 2. 同步日志缓存队列（断连时缓存，重连后补发，避免数据丢失）
+#define SYNC_QUEUE_MAX 1024         // 队列最大长度（可根据需求调整）
+typedef struct {
+    char *log;                      // 日志数据
+    int len;                        // 数据长度
+} sync_log_t;
+static sync_log_t g_sync_queue[SYNC_QUEUE_MAX];
+static int g_queue_head = 0;        // 队列头
+static int g_queue_tail = 0;        // 队列尾
+static pthread_mutex_t g_queue_mtx; // 队列互斥锁（协程安全，避免多协程同时操作队列）
+
+// 3. TCP保活设置函数（移至网络层内部，作为静态辅助函数）
+static int kvs_set_tcp_keepalive(int sockfd) {
+    if (sockfd < 0) return -1;
+    int opt = 1;
+    if (setsockopt(sockfd, SOL_SOCKET, SO_KEEPALIVE, &opt, sizeof(opt)) < 0) return -1;
+    opt = 5;
+    if (setsockopt(sockfd, IPPROTO_TCP, TCP_KEEPIDLE, &opt, sizeof(opt)) < 0) return -1;
+    opt = 3;
+    if (setsockopt(sockfd, IPPROTO_TCP, TCP_KEEPINTVL, &opt, sizeof(opt)) < 0) return -1;
+    opt = 10;
+    if (setsockopt(sockfd, IPPROTO_TCP, TCP_KEEPCNT, &opt, sizeof(opt)) < 0) return -1;
+    return 0;
+}
+
+// 4. 网络层内部辅助：创建非阻塞长连接（仅网络层调用）
+static int create_persistent_con() {
+    if (strlen(g_slave_ip) == 0 || g_slave_port == 0) return -1;
+    // 创建非阻塞socket
+    int sockfd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    if (sockfd < 0) return -1;
+    // 端口复用
+    int opt = 1;
+    setsockopt(sockfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    // 初始化地址
+    struct sockaddr_in slave_addr;
+    memset(&slave_addr, 0, sizeof(slave_addr));
+    slave_addr.sin_family = AF_INET;
+    slave_addr.sin_port = htons(g_slave_port);
+    slave_addr.sin_addr.s_addr = inet_addr(g_slave_ip);
+    if (slave_addr.sin_addr.s_addr == INADDR_NONE) {
+        close(sockfd);
+        return -1;
+    }
+    // 非阻塞connect
+    int ret = connect(sockfd, (struct sockaddr*)&slave_addr, sizeof(slave_addr));
+    if (ret == 0) goto CONN_SUCCESS;
+    if (errno != EINPROGRESS) {
+        close(sockfd);
+        return -1;
+    }
+    // 检测连接超时
+    fd_set wfds;
+    FD_ZERO(&wfds);
+    FD_SET(sockfd, &wfds);
+    struct timeval tv = {g_conn_timeout, 0};
+    ret = select(sockfd + 1, NULL, &wfds, NULL, &tv);
+    if (ret <= 0) {
+        close(sockfd);
+        return -1;
+    }
+    // 检测连接是否真的成功
+    int err = 0;
+    socklen_t err_len = sizeof(err);
+    getsockopt(sockfd, SOL_SOCKET, SO_ERROR, &err, &err_len);
+    if (err != 0) {
+        close(sockfd);
+        return -1;
+    }
+CONN_SUCCESS:
+    // 设置TCP保活
+    kvs_set_tcp_keepalive(sockfd);
+    return sockfd;
+}
+
+// 5. 网络层内部辅助：日志队列操作（入队/出队，带互斥锁，协程安全）
+static int sync_queue_push(const char *log, int len) {
+    if (log == NULL || len <= 0) return -1;
+    pthread_mutex_lock(&g_queue_mtx);
+    // 队列满则丢弃（或扩容，根据需求调整）
+    int next_tail = (g_queue_tail + 1) % SYNC_QUEUE_MAX;
+    if (next_tail == g_queue_head) {
+        pthread_mutex_unlock(&g_queue_mtx);
+        fprintf(stderr, "sync queue full, drop log\n");
+        return -1;
+    }
+    // 分配内存并拷贝数据
+    g_sync_queue[g_queue_tail].log = (char*)malloc(len);
+    memcpy(g_sync_queue[g_queue_tail].log, log, len);
+    g_sync_queue[g_queue_tail].len = len;
+    g_queue_tail = next_tail;
+    pthread_mutex_unlock(&g_queue_mtx);
+    return 0;
+}
+static sync_log_t *sync_queue_pop() {
+    pthread_mutex_lock(&g_queue_mtx);
+    if (g_queue_head == g_queue_tail) {
+        pthread_mutex_unlock(&g_queue_mtx);
+        return NULL;
+    }
+    sync_log_t *log = &g_sync_queue[g_queue_head];
+    g_queue_head = (g_queue_head + 1) % SYNC_QUEUE_MAX;
+    pthread_mutex_unlock(&g_queue_mtx);
+    return log;
+}
+// 6. 网络层内部辅助：补发缓存队列中的日志（重连成功后调用）
+static void sync_queue_replay() {
+    if (g_sync_fd < 0) return;
+    sync_log_t *log = NULL;
+    while ((log = sync_queue_pop()) != NULL) {
+        // 非阻塞发送，失败则重新入队并退出
+        int ret = send(g_sync_fd, log->log, log->len, 0);
+        if (ret == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            sync_queue_push(log->log, log->len);
+            free(log->log);
+            break;
+        }
+        // 发送成功/其他错误，释放内存
+        free(log->log);
+        log->log = NULL;
+        log->len = 0;
+        // 协程yield，避免占用过多CPU
+        nty_coroutine_yield(nty_schedule);
+    }
+}
+
+// 7. 网络层核心协程：主从长连接重连+日志补发（独立协程，与客户端处理并行）
+static void ntyco_sync_reconnect(void *arg) {
+    (void)arg;
+    while (1) {
+        // 检测长连接fd是否有效
+        if (g_sync_fd < 0) {
+            g_sync_fd = create_persistent_con();
+            if (g_sync_fd >= 0) {
+                printf("network layer: master connect slave success, fd=%d\n", g_sync_fd);
+                // 重连成功，补发缓存队列中的日志
+                sync_queue_replay();
+            } else {
+                printf("network layer: master connect slave fail, retry after %ds\n", g_reconn_interval);
+                sleep(g_reconn_interval);
+            }
+        } else {
+            // 连接有效，检测fd是否存活（简单方案：依赖TCP保活，或发送空包）
+            char test = 0;
+            int ret = send(g_sync_fd, &test, 0, 0);
+            if (ret == -1) {
+                printf("network layer: sync fd invalid, close fd=%d\n", g_sync_fd);
+                close(g_sync_fd);
+                g_sync_fd = -1;
+            }
+        }
+        // 协程yield，不阻塞调度器
+        nty_coroutine_yield(nty_schedule);
+    }
+}
+
+/************************ 网络层对外接口实现 ************************/
+// 1. 主从同步初始化（对外接口，主函数调用）
+int ntyco_sync_init(const char *slave_ip,
+    uint16_t slave_port,
+    int timeout,
+    int reconn_interval) {
+    if (slave_ip == NULL || strlen(slave_ip) == 0 || slave_port == 0 || timeout <= 0 || reconn_interval <= 0) {
+        return -1;
+    }
+    // 初始化内部配置
+    strncpy(g_slave_ip, slave_ip, sizeof(g_slave_ip)-1);
+    g_slave_port = slave_port;
+    g_conn_timeout = timeout;
+    g_reconn_interval = reconn_interval;
+    // 初始化缓存队列和互斥锁
+    memset(g_sync_queue, 0, sizeof(g_sync_queue));
+    pthread_mutex_init(&g_queue_mtx, NULL);
+    // 初始化长连接fd
+    g_sync_fd = -1;
+    printf("network layer: sync init success, slave=%s:%d\n", slave_ip, slave_port);
+    return 0;
+}
+
+// 2. 数据同步接口（对外核心接口，业务层KV引擎调用）
+int ntyco_sync_send(const char *log, int len) {
+    // 参数校验
+    if (log == NULL || len <= 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    // 情况1：长连接有效，非阻塞发送
+    if (g_sync_fd >= 0) {
+        int ret = send(g_sync_fd, log, len, 0);
+        if (ret == len) {
+            // 发送成功
+            return 0;
+        } else if (ret == -1) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                // 发送缓冲区满，加入缓存队列，后续补发
+                sync_queue_push(log, len);
+                nty_coroutine_yield(nty_schedule);
+                return 0;
+            } else {
+                // 连接失效，关闭fd，加入缓存队列
+                printf("network layer: send fail, conn invalid, cache log\n");
+                close(g_sync_fd);
+                g_sync_fd = -1;
+                sync_queue_push(log, len);
+                return 0;
+            }
+        } else {
+            // 部分发送，剩余部分加入缓存
+            sync_queue_push(log + ret, len - ret);
+            return 0;
+        }
+    }
+    // 情况2：长连接无效，直接加入缓存队列
+    sync_queue_push(log, len);
+    return 0;
+}
+
 
 // 协程函数：处理客户端读写
 void server_reader(void *arg) {
@@ -63,7 +293,7 @@ void server_reader(void *arg) {
 void server(void *arg) {
     unsigned short port = *(unsigned short*)arg;
 
-    // ① 创建非阻塞监听fd
+    // 创建非阻塞监听fd
     int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
     if (fd < 0) {
         perror("socket fail");

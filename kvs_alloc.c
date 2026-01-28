@@ -129,12 +129,12 @@ kvs_l2_alloc_cb_t* kvs_l2_alloc_init(
         return NULL;
     }
 
-    printf("参数校验通过\n");
+    // printf("参数校验通过\n");
     kvs_l2_alloc_cb_t* l2_cb = (kvs_l2_alloc_cb_t*)malloc(sizeof(kvs_l2_alloc_cb_t));
     if (l2_cb == NULL) {
         return NULL;
     }
-    printf("分配成功通过\n");
+    // printf("分配成功通过\n");
 
     l2_cb->init_chunk_size = init_chunk_size;
     l2_cb->step_size = step_size;
@@ -173,7 +173,7 @@ kvs_l2_alloc_cb_t* kvs_l2_alloc_init(
     }
 
     // 所有级别创建成功，返回二级控制块
-    printf("初始化通过%p\n", l2_cb);
+    // printf("初始化通过%p\n", l2_cb);
     return l2_cb;
 
 FAILED:
