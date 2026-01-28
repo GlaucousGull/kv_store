@@ -112,7 +112,7 @@ static int sync_queue_push(const char *log, int len) {
     int next_tail = (g_queue_tail + 1) % SYNC_QUEUE_MAX;
     if (next_tail == g_queue_head) {
         pthread_mutex_unlock(&g_queue_mtx);
-        fprintf(stderr, "sync queue full, drop log\n");
+        // fprintf(stderr, "sync queue full, drop log\n");
         return -1;
     }
     // 分配内存并拷贝数据
@@ -163,11 +163,11 @@ static void ntyco_sync_reconnect(void *arg) {
         if (g_sync_fd < 0) {
             g_sync_fd = create_persistent_con();
             if (g_sync_fd >= 0) {
-                printf("network layer: master connect slave success, fd=%d\n", g_sync_fd);
+                // printf("network layer: master connect slave success, fd=%d\n", g_sync_fd);
                 // 重连成功，补发缓存队列中的日志
                 sync_queue_replay();
             } else {
-                printf("network layer: master connect slave fail, retry after %ds\n", g_reconn_interval);
+                // printf("network layer: master connect slave fail, retry after %ds\n", g_reconn_interval);
                 sleep(g_reconn_interval);
             }
         } else {
@@ -175,7 +175,7 @@ static void ntyco_sync_reconnect(void *arg) {
             char test = 0;
             int ret = send(g_sync_fd, &test, 0, 0);
             if (ret == -1) {
-                printf("network layer: sync fd invalid, close fd=%d\n", g_sync_fd);
+                // printf("network layer: sync fd invalid, close fd=%d\n", g_sync_fd);
                 close(g_sync_fd);
                 g_sync_fd = -1;
             }
@@ -204,7 +204,7 @@ int ntyco_sync_init(const char *slave_ip,
     pthread_mutex_init(&g_queue_mtx, NULL);
     // 初始化长连接fd
     g_sync_fd = -1;
-    printf("network layer: sync init success, slave=%s:%d\n", slave_ip, slave_port);
+    // printf("network layer: sync init success, slave=%s:%d\n", slave_ip, slave_port);
     return 0;
 }
 

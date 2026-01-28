@@ -41,12 +41,12 @@ void testcase(int connect_fd, const char* msg, const char* pattern, const char* 
 	char result[MAX_MSG_LENGTH] = {0};
 	recv_msg(connect_fd, result, MAX_MSG_LENGTH);
 
-	// if (strcmp(result, pattern) == 0) {
-	// 	// printf("==> PASS ->  %s\n", description);
-	// } else {
-	// 	printf("==> FAILED -> %s, '%s' != '%s' \n", description, result, pattern);
-	// 	return;
-	// }
+	if (strcmp(result, pattern) == 0) {
+		// printf("==> PASS ->  %s\n", description);
+	} else {
+		printf("==> FAILED -> %s, '%s' != '%s' \n", description, result, pattern);
+		return;
+	}
 }
 
 int connect_tcpserver(const char* ip, unsigned short port) {
