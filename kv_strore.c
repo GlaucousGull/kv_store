@@ -745,6 +745,9 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
 int kvs_protocol(char *msg, int length, char *response) {
     if (msg == NULL || length <= 0 || response == NULL) return -1;
 
+    // 要发送给读端需要完整的 cmd-key-vlaue，先拷贝一个副本
+    char cp_msg[1024] = {0};
+    strcpy(cp_msg, msg);
     memset(response, 0, 1024);
     char *tokens[KVS_MAX_TOKENS] = {0};
     int count = kvs_split_token(msg, tokens);
@@ -756,7 +759,16 @@ int kvs_protocol(char *msg, int length, char *response) {
     int ret = kvs_filter_protocol(tokens, count, response);
     
     if(ret > 0) {
-        ntyco_sync_send(msg, length);
+        // ==============================================
+        // 核心新增：为同步指令追加\r\n，保证读端能正确解析
+        // 1. 追加\r\n到cp_msg末尾（cp_msg是1024缓冲区，足够容纳）
+        // 2. 更新length为「原始长度+2」（\r\n占2个字节）
+        // ==============================================
+        strcat(cp_msg, "\r\n");
+        int sync_length = length + 2; // 同步长度包含\r\n
+        // 发送带\r\n的完整指令，传入更新后的长度
+        ntyco_sync_send(cp_msg, sync_length);
+        // ==============================================
     }
 
     #if ENABLE_FULL_PERSISTENCE
@@ -949,9 +961,17 @@ int main(int argc, char *argv[]) {
 
     // 连接读服
     char* read_ip = "192.168.232.137";
-    uint32_t read_port = 2000;
+    uint32_t read_port = 8000;
     ntyco_sync_init(read_ip, read_port, 3, 3);
-
+    // sleep(3);
+    char send_char[] = "RSET shi 22\r\n";
+    int send_ret = ntyco_sync_send(send_char, strlen(send_char));
+    // if (send_ret == 0) {
+    //     printf("写端：同步指令发送成功 → %s", send_char);
+    // } else {
+    //     printf("写端：同步指令发送失败！ret=%d\n", send_ret);
+    //     perror("send error");
+    // }
 	int port = atoi(argv[1]);
 
 	init_kvengine();
@@ -963,6 +983,8 @@ int main(int argc, char *argv[]) {
         printf("增量持久化句柄初始化失败");
     }
     #endif
+    // 将容器中的数据同步到读服
+    // kv_persistence_load_to_container((kvs_container_t*)&global_rbtree, kv_send_read_server, NULL);
 
     // 打印容器数据（根据启用的容器类型选择全局容器）
 // #if ENABLE_ARRAY

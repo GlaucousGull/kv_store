@@ -29,6 +29,10 @@
 #define ENABLE_HASH			KVS_CONTAINER & 0x4
 #define ENABLE_SKIPLIST	    KVS_CONTAINER & 0x8
 
+
+extern int ntyco_sync_init(const char *slave_ip, uint16_t slave_port, int timeout, int reconn_interval);
+extern int ntyco_sync_send(const char *log, int len);
+
 // 内存池控制宏
 #define ENABLE_MEMPOOL 1
 

@@ -57,8 +57,10 @@ static int kvs_set_tcp_keepalive(int sockfd) {
 // 4. 网络层内部辅助：创建非阻塞长连接（仅网络层调用）
 static int create_persistent_con() {
     if (strlen(g_slave_ip) == 0 || g_slave_port == 0) return -1;
+    fprintf(stderr, "network: create_persistent_con try %s:%d\n", g_slave_ip, g_slave_port);
     // 创建非阻塞socket
     int sockfd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    fprintf(stderr, "network: created socket fd=%d\n", sockfd);
     if (sockfd < 0) return -1;
     // 端口复用
     int opt = 1;
@@ -75,6 +77,10 @@ static int create_persistent_con() {
     }
     // 非阻塞connect
     int ret = connect(sockfd, (struct sockaddr*)&slave_addr, sizeof(slave_addr));
+    // printf("长连接建立%d\n", ret);
+    if (ret < 0) {
+        fprintf(stderr, "network: connect returned %d, errno=%d (%s)\n", ret, errno, strerror(errno));
+    }
     if (ret == 0) goto CONN_SUCCESS;
     if (errno != EINPROGRESS) {
         close(sockfd);
@@ -87,6 +93,7 @@ static int create_persistent_con() {
     struct timeval tv = {g_conn_timeout, 0};
     ret = select(sockfd + 1, NULL, &wfds, NULL, &tv);
     if (ret <= 0) {
+        fprintf(stderr, "network: select returned %d, errno=%d (%s)\n", ret, errno, strerror(errno));
         close(sockfd);
         return -1;
     }
@@ -101,6 +108,7 @@ static int create_persistent_con() {
 CONN_SUCCESS:
     // 设置TCP保活
     kvs_set_tcp_keepalive(sockfd);
+    fprintf(stderr, "network: create_persistent_con success fd=%d\n", sockfd);
     return sockfd;
 }
 
@@ -112,7 +120,7 @@ static int sync_queue_push(const char *log, int len) {
     int next_tail = (g_queue_tail + 1) % SYNC_QUEUE_MAX;
     if (next_tail == g_queue_head) {
         pthread_mutex_unlock(&g_queue_mtx);
-        // fprintf(stderr, "sync queue full, drop log\n");
+        fprintf(stderr, "network: sync queue full, drop log (len=%d)\n", len);
         return -1;
     }
     // 分配内存并拷贝数据
@@ -140,11 +148,21 @@ static void sync_queue_replay() {
     sync_log_t *log = NULL;
     while ((log = sync_queue_pop()) != NULL) {
         // 非阻塞发送，失败则重新入队并退出
-        int ret = send(g_sync_fd, log->log, log->len, 0);
-        if (ret == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        int ret = send(g_sync_fd, log->log, log->len, MSG_NOSIGNAL);
+        if (ret == -1) {
+            fprintf(stderr, "network: sync replay send fail, errno=%d (%s)\n", errno, strerror(errno));
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
             sync_queue_push(log->log, log->len);
             free(log->log);
             break;
+            } else {
+                /* connection likely dead, close and requeue */
+                close(g_sync_fd);
+                g_sync_fd = -1;
+                sync_queue_push(log->log, log->len);
+                free(log->log);
+                break;
+            }
         }
         // 发送成功/其他错误，释放内存
         free(log->log);
@@ -163,11 +181,11 @@ static void ntyco_sync_reconnect(void *arg) {
         if (g_sync_fd < 0) {
             g_sync_fd = create_persistent_con();
             if (g_sync_fd >= 0) {
-                // printf("network layer: master connect slave success, fd=%d\n", g_sync_fd);
+                printf("network layer: master connect slave success, fd=%d\n", g_sync_fd);
                 // 重连成功，补发缓存队列中的日志
                 sync_queue_replay();
             } else {
-                // printf("network layer: master connect slave fail, retry after %ds\n", g_reconn_interval);
+                printf("network layer: master connect slave fail, retry after %ds\n", g_reconn_interval);
                 sleep(g_reconn_interval);
             }
         } else {
@@ -175,7 +193,7 @@ static void ntyco_sync_reconnect(void *arg) {
             char test = 0;
             int ret = send(g_sync_fd, &test, 0, 0);
             if (ret == -1) {
-                // printf("network layer: sync fd invalid, close fd=%d\n", g_sync_fd);
+                printf("network layer: sync fd invalid, close fd=%d\n", g_sync_fd);
                 close(g_sync_fd);
                 g_sync_fd = -1;
             }
@@ -217,11 +235,13 @@ int ntyco_sync_send(const char *log, int len) {
     }
     // 情况1：长连接有效，非阻塞发送
     if (g_sync_fd >= 0) {
-        int ret = send(g_sync_fd, log, len, 0);
+        int ret = send(g_sync_fd, log, len, MSG_NOSIGNAL);
         if (ret == len) {
             // 发送成功
+            // printf("发送数据: %s\n", log);
             return 0;
         } else if (ret == -1) {
+            fprintf(stderr, "network: send returned -1, errno=%d (%s)\n", errno, strerror(errno));
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
                 // 发送缓冲区满，加入缓存队列，后续补发
                 sync_queue_push(log, len);
@@ -229,7 +249,7 @@ int ntyco_sync_send(const char *log, int len) {
                 return 0;
             } else {
                 // 连接失效，关闭fd，加入缓存队列
-                printf("network layer: send fail, conn invalid, cache log\n");
+                printf("network layer: send fail, conn invalid, cache log errno=%d (%s)\n", errno, strerror(errno));
                 close(g_sync_fd);
                 g_sync_fd = -1;
                 sync_queue_push(log, len);
@@ -237,11 +257,40 @@ int ntyco_sync_send(const char *log, int len) {
             }
         } else {
             // 部分发送，剩余部分加入缓存
+            fprintf(stderr, "network: partial send %d/%d, caching remainder\n", ret, len);
             sync_queue_push(log + ret, len - ret);
             return 0;
         }
     }
-    // 情况2：长连接无效，直接加入缓存队列
+    // 情况2：长连接无效，尝试同步建立连接并立即发送（减少主线程异步等待）
+    // 如果同步连接失败，再入队等待后台重连补发
+    int newfd = create_persistent_con();
+    if (newfd >= 0) {
+        g_sync_fd = newfd;
+        int ret = send(g_sync_fd, log, len, 0);
+        if (ret == len) {
+            return 0; /* 发送成功 */
+        } else if (ret == -1) {
+            fprintf(stderr, "network: sync send after connect failed, errno=%d (%s)\n", errno, strerror(errno));
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                sync_queue_push(log, len);
+                nty_coroutine_yield(nty_schedule);
+                return 0;
+            } else {
+                close(g_sync_fd);
+                g_sync_fd = -1;
+                sync_queue_push(log, len);
+                return 0;
+            }
+        } else {
+            /* 部分发送，缓存剩余 */
+            sync_queue_push(log + ret, len - ret);
+            return 0;
+        }
+    }
+
+    /* 同步连接也失败，打印errno并加入缓存队列由后台重连协程补发 */
+    fprintf(stderr, "network: create_persistent_con failed when trying sync send, errno=%d (%s)\n", errno, strerror(errno));
     sync_queue_push(log, len);
     return 0;
 }
@@ -355,8 +404,16 @@ int ntyco_start(unsigned short port, msg_handler handler) {
         return -1;
     }
 
+    // 创建重连协程（用于主从同步重连和补发）
+    int ret = nty_coroutine_create(nty_schedule, ntyco_sync_reconnect, NULL);
+    if (ret != 0) {
+        printf("创建重连协程失败！\n");
+        nty_schedule_destroy(nty_schedule);
+        return -1;
+    }
+
     // 创建服务器协程
-    int ret = nty_coroutine_create(nty_schedule, server, &port);
+    ret = nty_coroutine_create(nty_schedule, server, &port);
     if (ret != 0) {
         printf("创建服务器协程失败！\n");
         nty_schedule_destroy(nty_schedule);

@@ -86,8 +86,8 @@ target_link_libraries(server
     pthread
     crypto
     uring
+    rt
 )
-
 target_link_libraries(testpersistaence
     pthread
     crypto
