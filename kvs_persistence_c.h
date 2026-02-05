@@ -31,7 +31,7 @@ KVPersistenceHandle kv_persistence_create(const char* filename);
 void kv_persistence_destroy(KVPersistenceHandle handle);
 
 // 打开持久化文件
-KVError kv_persistence_open_wirte(KVPersistenceHandle handle);
+KVError kv_persistence_open_write(KVPersistenceHandle handle);
 KVError kv_persistence_open_read(KVPersistenceHandle handle);
 
 // 关闭文件

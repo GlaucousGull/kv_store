@@ -509,7 +509,7 @@ static void rb_delete_fixup(rb_root_t *root, rb_node_t *x) {
 static int rb_delete(rb_root_t *root, const char *key) {
     // 1. 参数合法性检查
     if (root == NULL || key == NULL) {
-        return -1;
+        return -2;
     }
 
     // 2. 查找要删除的节点z
@@ -690,7 +690,7 @@ char* kvs_rbtree_get(kvs_rbtree_t *inst, char *key) {
  */
 int kvs_rbtree_del(kvs_rbtree_t *inst, char *key) {
     if (inst == NULL || key == NULL) {
-        return -1;
+        return -3;
     }
     return rb_delete(inst, key);
 }

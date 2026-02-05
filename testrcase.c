@@ -45,20 +45,21 @@ int recv_msg(int connect_fd, char* msg, int length) {
     return res;
 }
 
-void testcase(int connect_fd, const char* msg, const char* pattern, const char* description) {
-    if (!msg || !pattern || !description) return ;
+int_fast64_t testcase(int connect_fd, const char* msg, const char* pattern, const char* description) {
+    if (!msg || !pattern || !description) return -1;
 
     send_msg(connect_fd, msg, strlen(msg));
 
 	char result[MAX_MSG_LENGTH] = {0};
 	recv_msg(connect_fd, result, MAX_MSG_LENGTH);
 
-	// if (strcmp(result, pattern) == 0) {
-	// 	// printf("==> PASS ->  %s\n", description);
-	// } else {
-	// 	printf("==> FAILED -> %s, '%s' != '%s' \n", description, result, pattern);
-	// 	return;
-	// }
+	if (strcmp(result, pattern) == 0) {
+		// printf("==> PASS ->  %s\n", description);
+        return 0;
+	} else {
+		printf("==> FAILED -> %s, '%s' != '%s' \n", description, result, pattern);
+		return -1;
+	}
 }
 
 int connect_tcpserver(const char* ip, unsigned short port) {
@@ -429,36 +430,27 @@ void skiplist_testcase_1w(int connfd) {
 }
 
 void rbtree_testcase_1w_(int connect_fd) {
-    int count = 10000;
+    int count = 100000;
     struct timeval tv_begin;
     gettimeofday(&tv_begin, NULL);
 
     for(int i = 0; i < count; i++) {
-        char cmd[128] = {0};
-        snprintf(cmd, 128, "RSET people%d shi%d", i, i);
-        testcase(connect_fd, cmd, "OK\r\n", "REST-People");
-    }
-
-    for(int i = 0; i < count; i++) {
-        char cmd[128] = {0};
-        snprintf(cmd, 128, "RGET people%d", i);
-        
-        char result[128] = {0};
-        snprintf(result, 128, "shi%d", i);
-
-        testcase(connect_fd, cmd, result, "RGET-People");
-    }
-    for(int i = 0; i < count; i++) {
-        char cmd[128] = {0};
-        snprintf(cmd, 128, "RMOD people%d chen%d", i, i);
-        testcase(connect_fd, cmd, "OK\r\n", "REST-People");
+		testcase(connect_fd, "RSET Teacher King", "OK\r\n", "SET-Teacher");
+		testcase(connect_fd, "RGET Teacher", "King\r\n", "GET-Teacher");
+		testcase(connect_fd, "RMOD Teacher Darren", "OK\r\n", "MOD-Teacher");
+		testcase(connect_fd, "RGET Teacher", "Darren\r\n", "GET-Teacher");
+		testcase(connect_fd, "REXIST Teacher", "EXIST\r\n", "GET-Teacher");
+		testcase(connect_fd, "RDEL Teacher", "OK\r\n", "DEL-Teacher");
+		testcase(connect_fd, "RGET Teacher", "NO EXIST\r\n", "GET-Teacher");
+		testcase(connect_fd, "RMOD Teacher KING", "NO EXIST\r\n", "MOD-Teacher");
+		testcase(connect_fd, "REXIST Teacher", "NO EXIST\r\n", "GET-Teacher");
     }
     struct timeval tv_end;
 	gettimeofday(&tv_end, NULL);
 
 	int time_used = TIME_SUB_MS(tv_end, tv_begin); // ms
 
-	printf("rbtree testcase --> time_used: %d, qps: %d\n", time_used, 30000 * 1000 / time_used);
+	printf("rbtree testcase --> time_used: %d, qps: %d\n", time_used, 9 * count * 1000 / time_used);
 }
 
 /**
@@ -472,19 +464,19 @@ void incr_persistence_test(int connect_fd, const char* ip, int port) {
     
     // 阶段1：批量增量指令写入（SET/MOD/DEL）
     printf("\n【阶段1：批量增量指令写入】\n");
-    const int test_count = 1000; // 批量测试1000条
+    const int test_count = 50000; // 批量测试50000条
     for (int i = 0; i < test_count; i++) {
-        char set_cmd[256] = {0};
-        char mod_cmd[256] = {0};
-        char del_cmd[256] = {0};
+        char set_cmd[128] = {0};
+        char mod_cmd[128] = {0};
+        char del_cmd[128] = {0};
 
         // 1. SET指令
-        snprintf(set_cmd, 256, "SET incr_test_%d init_%d", i, i);
+        snprintf(set_cmd, 128, "SET incr_test_%d init_%d", i, i);
         testcase(connect_fd, set_cmd, "OK\r\n", "IncrTest-SET");
 
         // 2. MOD指令（偶数key修改，奇数key不修改，用于对比）
         if (i % 2 == 0) {
-            snprintf(mod_cmd, 256, "MOD incr_test_%d mod_%d", i, i);
+            snprintf(mod_cmd, 128, "MOD incr_test_%d mod_%d", i, i);
             testcase(connect_fd, mod_cmd, "OK\r\n", "IncrTest-MOD");
         }
 
@@ -494,8 +486,8 @@ void incr_persistence_test(int connect_fd, const char* ip, int port) {
             testcase(connect_fd, del_cmd, "OK\r\n", "IncrTest-DEL");
         }
 
-        // 打印进度（每200条）
-        if ((i + 1) % 200 == 0) {
+        // 打印进度（每10000条）
+        if ((i + 1) % 10000 == 0) {
             printf("  批量写入进度：%d/%d\n", i + 1, test_count);
         }
     }
@@ -516,8 +508,8 @@ void incr_persistence_test(int connect_fd, const char* ip, int port) {
 
     // 验证数据：SET/MOD/DEL的结果是否正确
     for (int i = 0; i < test_count; i++) {
-        char get_cmd[256] = {0};
-        char expect[256] = {0};
+        char get_cmd[128] = {0};
+        char expect[128] = {0};
         snprintf(get_cmd, 256, "GET incr_test_%d", i);
 
         // 1. 被删除的key → 预期NO EXIST
@@ -535,8 +527,8 @@ void incr_persistence_test(int connect_fd, const char* ip, int port) {
             testcase(new_connect_fd, get_cmd, expect, "IncrTest-Recovery-SET");
         }
 
-        // 打印验证进度（每200条）
-        if ((i + 1) % 200 == 0) {
+        // 打印验证进度（每10000条）
+        if ((i + 1) % 10000 == 0) {
             printf("  增量恢复验证进度：%d/%d\n", i + 1, test_count);
         }
     }
@@ -792,14 +784,114 @@ void incr_persistence_hash_test(int connect_fd, const char* ip, int port) {
     printf("\n===== 哈希表增量持久化测试完成 =====\n");
 }
 
+// 持久化测试统计结构体
+typedef struct {
+    int total_write;      // 总写入条数
+    int success_write;    // 写入成功条数
+    int success_read;     // 重启后读取成功条数
+    double accuracy;          // 持久化准确率 = read_success / write_success
+} RbtPersistStat;
+
+// 工具函数：构造标准化的RBT指令（避免重复代码）
+static void build_rbt_cmd(char* buf, size_t buf_len, const char* cmd,
+                         const char* key_prefix, int idx, const char* value) {
+    if (!buf || buf_len == 0) return;
+    snprintf(buf, buf_len, "%s %s_%05d %s", cmd, key_prefix, idx, value);
+}
+
+/**
+ * @brief 红黑树大容量持久化测试：写入5w条数据 -> 重启服务器 -> 读取验证 -> 统计结果
+ * @param connect_fd 客户端连接套接字
+ * @param stat 测试统计结果输出
+ */
+void batch_rbtree_persistence_test(int connect_fd, char* ip, unsigned short port, RbtPersistStat* stat) {
+    if (!stat) return;
+    memset(stat, 0, sizeof(RbtPersistStat));
+    const int BATCH_COUNT = 50000;  // int类型，5万无溢出
+    const char* KEY_PREFIX = "rbt_persist";
+    const char* WRITE_VALUE = "persist_test_value";
+    char cmd_buf[512] = {0};
+    char desc_buf[256] = {0};
+
+    printf("\n===== 开始5万条数据持久化写入测试 =====\n");
+    // 循环变量i改为int
+    for (int i = 0; i < BATCH_COUNT; i++) {
+        stat->total_write++;
+        build_rbt_cmd(cmd_buf, sizeof(cmd_buf), "RSET", KEY_PREFIX, i, WRITE_VALUE);
+        snprintf(desc_buf, sizeof(desc_buf), "持久化写入-%05d", i);
+
+        if (testcase(connect_fd, cmd_buf, "OK\r\n", desc_buf) == 0) {
+            stat->success_write++;
+        }
+
+        // 进度打印：%d 替代 %lld
+        if ((i + 1) % 10000 == 0) {
+            printf("  写入进度：%d/%d，当前成功数：%d\n",
+                   i + 1, BATCH_COUNT, stat->success_write);
+        }
+    }
+
+    printf("\n===== 写入阶段完成 =====\n");
+    printf("总写入条数：%d | 写入成功条数：%d | 写入失败条数：%d\n",
+           stat->total_write, stat->success_write, stat->total_write - stat->success_write);
+
+    // 重启提示
+    printf("\n=============================================\n");
+    printf("【请操作】关闭服务器进程 → 重新启动服务器 → 保持当前客户端连接\n");
+    printf("服务器重启完成后，按回车键继续执行读取验证测试...\n");
+    printf("=============================================\n");
+    getchar();
+    // 重连服务器
+    close(connect_fd);
+    int new_connect_fd = connect_tcpserver(ip, port);
+    if (new_connect_fd == -1) {
+        fprintf(stderr, "  重连服务器失败，哈希表增量恢复验证终止\n");
+        return;
+    }
+    printf("  重连服务器成功，开始验证哈希表增量数据...\n");
+
+    // 读取验证阶段
+    printf("\n===== 开始5万条数据读取验证测试 =====\n");
+    char expect_pattern[256] = {0};
+    snprintf(expect_pattern, sizeof(expect_pattern), "%s\r\n", WRITE_VALUE);
+
+    for (int i = 0; i < BATCH_COUNT; i++) {
+        build_rbt_cmd(cmd_buf, sizeof(cmd_buf), "RGET", KEY_PREFIX, i, "");
+        snprintf(desc_buf, sizeof(desc_buf), "持久化读取-%05d", i);
+
+        if (testcase(new_connect_fd, cmd_buf, expect_pattern, desc_buf) == 0) {
+            stat->success_read++;
+        }
+
+        if ((i + 1) % 10000 == 0) {
+            printf("  读取进度：%d/%d，当前验证成功数：%d\n",
+                   i + 1, BATCH_COUNT, stat->success_read);
+        }
+    }
+
+    // 计算准确率
+    if (stat->success_write > 0) {
+        stat->accuracy = (double)stat->success_read / stat->success_write * 100;
+    } else {
+        stat->accuracy = 0.0;
+    }
+
+    // 最终统计：全用%d
+    printf("\n===== 红黑树持久化测试最终统计报告 =====\n");
+    printf("写入成功条数：%d\n", stat->success_write);
+    printf("读取验证成功条数：%d\n", stat->success_read);
+    printf("数据持久化准确率：%.2f%%\n", stat->accuracy);
+    printf("=========================================\n");
+}
+
 // 红黑树全量功能测试函数（独立指令：RSET/RGET/RMOD/RDEL/REXIST）
-void full_feature_rbtree_test(int connect_fd) {
+// 红黑树全量功能测试函数（基础测试 + 大容量持久化测试）
+void full_feature_rbtree_test(int connect_fd, char* ip, unsigned short port) {
     printf("\n===== 开始红黑树全量功能测试 =====\n");
     
-    // 测试用例分组：基础指令、边界值、特殊字符
-    // 1. 基础指令测试（RSET/RGET/RMOD/RDEL/REXIST）
+    // ===================== 原有基础指令测试（保留不动）=====================
     printf("\n【1. 红黑树基础指令测试】\n");
-    for (int i = 0; i < 50; i++) { // 小规模测试，验证正确性
+    for (int i = 0; i < 50; i++) { 
         char rset_cmd[256] = {0};
         char rget_cmd[256] = {0};
         char rmod_cmd[256] = {0};
@@ -808,7 +900,6 @@ void full_feature_rbtree_test(int connect_fd) {
         char expect_rget[256] = {0};
         char expect_rmod[256] = {0};
 
-        // 构造红黑树指令
         snprintf(rset_cmd, 256, "RSET rbt_full_test_%d rbt_base_value_%d", i, i);
         snprintf(rget_cmd, 256, "RGET rbt_full_test_%d", i);
         snprintf(rmod_cmd, 256, "RMOD rbt_full_test_%d rbt_mod_value_%d", i, i);
@@ -817,7 +908,6 @@ void full_feature_rbtree_test(int connect_fd) {
         snprintf(expect_rget, 256, "rbt_base_value_%d\r\n", i);
         snprintf(expect_rmod, 256, "rbt_mod_value_%d\r\n", i);
 
-        // 执行测试：RSET → REXIST → RGET → RMOD → RGET → RDEL → REXIST → RGET（验证删除）
         testcase(connect_fd, rset_cmd, "OK\r\n", "RbtFullTest-RSET");
         testcase(connect_fd, rexist_cmd, "EXIST\r\n", "RbtFullTest-REXIST");
         testcase(connect_fd, rget_cmd, expect_rget, "RbtFullTest-RGET");
@@ -827,34 +917,30 @@ void full_feature_rbtree_test(int connect_fd) {
         testcase(connect_fd, rexist_cmd, "NO EXIST\r\n", "RbtFullTest-RDEL-REXIST");
         testcase(connect_fd, rget_cmd, "NO EXIST\r\n", "RbtFullTest-RDEL-Verify");
 
-        // 每10个用例打印进度
         if ((i + 1) % 10 == 0) {
             printf("  红黑树基础指令测试进度：%d/50\n", i + 1);
         }
     }
 
-    // 2. 边界值测试（空值、超长key/value）
+    // 边界值测试
     printf("\n【2. 红黑树边界值测试】\n");
-    // 2.1 空value测试（显式传""）
     testcase(connect_fd, "RSET rbt_empty_value_key \"\"", "OK\r\n", "RbtFullTest-EmptyValue-RSET");
-    testcase(connect_fd, "RGET rbt_empty_value_key", "\r\n", "RbtFullTest-EmptyValue-RGET");
+    testcase(connect_fd, "RGET rbt_empty_value_key", "\"\"\r\n", "RbtFullTest-EmptyValue-RGET");
     
-    // 2.2 超长key测试（128字符）
     char rbt_long_key_cmd[512] = {0};
     char rbt_long_key[129] = {0};
-    memset(rbt_long_key, 'r', 128); // 构造128字符的key
+    memset(rbt_long_key, 'r', 128);
     snprintf(rbt_long_key_cmd, 512, "RSET %s rbt_long_key_value", rbt_long_key);
     testcase(connect_fd, rbt_long_key_cmd, "OK\r\n", "RbtFullTest-LongKey-RSET");
     snprintf(rbt_long_key_cmd, 512, "RGET %s", rbt_long_key);
     testcase(connect_fd, rbt_long_key_cmd, "NO EXIST\r\n", "RbtFullTest-LongKey-RGET");
 
-    // 3. 特殊字符测试（空格、中文、符号）
+    // 特殊字符测试
     printf("\n【3. 红黑树特殊字符测试】\n");
     testcase(connect_fd, "RSET rbt_special_key 测试123!@# 空格", "OK\r\n", "RbtFullTest-SpecialChar-RSET");
-    // 以' '字符为分割依据，不期望后续的字符放在value中
     testcase(connect_fd, "RGET rbt_special_key", "测试123!@#\r\n", "RbtFullTest-SpecialChar-RGET");
 
-    // 4. 红黑树兼容性验证
+    // 兼容性验证
     printf("\n【4. 红黑树兼容性验证】\n");
     char rbt_compat_set[256] = {0};
     char rbt_compat_get[256] = {0};
@@ -863,7 +949,11 @@ void full_feature_rbtree_test(int connect_fd) {
     testcase(connect_fd, rbt_compat_set, "OK\r\n", "RbtFullTest-Compat-RSET");
     testcase(connect_fd, rbt_compat_get, "rbtree_compat_value\r\n", "RbtFullTest-Compat-RGET");
 
-    printf("\n===== 红黑树全量功能测试完成 =====\n");
+    // ===================== 新增：5万条大容量持久化测试 =====================
+    RbtPersistStat stat;
+    batch_rbtree_persistence_test(connect_fd, ip, port, &stat);
+
+    printf("\n===== 红黑树全量功能测试全部完成 =====\n");
 }
 
 // 哈希表全量功能测试函数（独立指令：HSET/HGET/HMOD/HDEL/HEXIST）
@@ -1080,10 +1170,10 @@ int main(int argc, char** argv) {
 
     // 测试持久化能力
     // 全量功能测试（各类数据收发+存储）
-    // full_feature_test(connect_fd);
+    // full_feature_rbtree_test(connect_fd, ip, port);
 
     // 增量持久化测试（SET/MOD/DEL + 重启恢复）
-    // incr_persistence_test(connect_fd, ip, port);
+    // incr_persistence_rbtree_test(connect_fd, ip, port);
 
     // incr_persistence_rbtree_test(connect_fd, ip, port);
     // full_feature_rbtree_test(connect_fd);

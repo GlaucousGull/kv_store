@@ -157,7 +157,7 @@ void kvs_skiplist_destory(kvs_skiplist_t *inst) {
  */
 int kvs_skiplist_set(kvs_skiplist_t *inst, char *key, char *value) {
     if (inst == NULL || key == NULL || value == NULL || inst->header == NULL) {
-        return -1;
+        return -3;
     }
 
     // 存储各层的前置节点
@@ -181,7 +181,7 @@ int kvs_skiplist_set(kvs_skiplist_t *inst, char *key, char *value) {
 
     // 3. 创建新节点
     node = skip_create_node(key, value, level);
-    if (node == NULL) return -1;
+    if (node == NULL) return -2;
 
     // 4. 调整各层的前进指针，插入新节点
     for (uint32_t i = 0; i < level; i++) {
@@ -262,7 +262,7 @@ int kvs_skiplist_del(kvs_skiplist_t *inst, char *key) {
  */
 int kvs_skiplist_mod(kvs_skiplist_t *inst, char *key, char *value) {
     if (inst == NULL || key == NULL || value == NULL || inst->header == NULL) {
-        return -1;
+        return -3;
     }
 
     // 存储各层的前置节点（仅用于查找）
@@ -270,7 +270,7 @@ int kvs_skiplist_mod(kvs_skiplist_t *inst, char *key, char *value) {
     // 查找目标节点
     skip_node_t *node = skip_find_node(inst, key, update);
     if (node == NULL) {
-        return -1; // key不存在
+        return -2; // key不存在
     }
 
     // 重新分配value内存（适配新值长度）

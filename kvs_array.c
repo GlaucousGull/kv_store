@@ -41,14 +41,14 @@ void kvs_array_destory(kvs_array_t* inst) {
 }
 
 int kvs_array_set(kvs_array_t* inst, char* key, char* value) {
-    if(inst == NULL || key == NULL || value == NULL) return -1;
-    if(inst->table == NULL) return -3;
-    if(inst->total >= KVS_ARRAY_SIZE) return -1;
+    if(inst == NULL || key == NULL || value == NULL) return -3;
+    if(inst->table == NULL) return -2;
+    if(inst->total >= KVS_ARRAY_SIZE) return -2;
 
-    // 新增：检查key是否已存在
+    // 检查key是否已存在
     for(int i = 0; i < KVS_ARRAY_SIZE; i++) {
         if(inst->table[i].key != NULL && strcmp(inst->table[i].key, key) == 0) {
-            return 1; // 已存在返回1 → 分流器返回EXIST
+            return -1;
         }
     }
 
@@ -74,7 +74,7 @@ int kvs_array_set(kvs_array_t* inst, char* key, char* value) {
 
     kvs_free(kcopy);
     kvs_free(kvalue);
-    return -1;
+    return -2;
 }
 
 char* kvs_array_get(kvs_array_t* inst, char* key) {

@@ -7,7 +7,11 @@ KVPersistence::KVPersistence(const std::string& filename)
     :m_filename(filename)
     ,m_isReadable(false)
     ,m_isWritable(false)
-    {}
+    {
+        // 初始化时就自动检查文件是否存在，如果不存在自动创建相应的文件
+        m_ofs.open(m_filename, std::ios::app);
+        m_ofs.close();
+    }
 
 // 析构函数实现
 KVPersistence::~KVPersistence() {

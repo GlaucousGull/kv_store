@@ -8,6 +8,7 @@
 #include "kv_strore.h"
 #include "kvs_persistence_c.h"
 #include "kvs_alloc.h"
+extern void ntyco_sync_send(char *msg, int len);
 #include <pthread.h>
 #include <signal.h>
 #include <unistd.h>
@@ -25,7 +26,7 @@ const char* g_incr_filename =  "./kvIncrTest.txt";
 
 #if ENABLE_FULL_PERSISTENCE
 // 全局持久化句柄
-KVPersistenceHandle g_kv_persist_handle;
+KVPersistenceHandle g_kv_full_persist_handle;
 #endif
 
 #if ENABLE_INCR_PERSISTENCE
@@ -33,11 +34,15 @@ KVPersistenceHandle g_kv_persist_handle;
 KVPersistenceHandle g_kv_incr_persist_handle;
 #endif
 
+// 执行成功标记：1=成功，0=失败
+#define KVS_EXEC_FAIL  0
+#define KVS_EXEC_SUCCESS 1
 
 // 内存缓冲设计
-#define KV_BUFFER_THRESHOLD 10000     // 缓冲阈值
-int g_kv_opreator_count = 0;                      // 缓冲操作计数器
-pthread_mutex_t g_kv_mutex;         // 计数器锁
+#define KV_BUFFER_THRESHOLD 10000       // 缓冲阈值
+int write_cmd_flag = 0;
+int g_kv_opreator_count = 0;            // 缓冲操作计数器
+pthread_mutex_t g_kv_mutex;             // 计数器锁
 
 #if ENABLE_FULL_PERSISTENCE
 // 信号处理函数
@@ -53,7 +58,7 @@ static void sigchld_handler(int sig) {
     }
 }
 
-//
+// 初始化信号处理函数
 void kv_flush_sigchld_init() {
     struct sigaction sa;
     // 清空信号屏蔽集
@@ -67,11 +72,12 @@ void kv_flush_sigchld_init() {
     }
 }
 
+// 全量刷盘
 int kv_persist_flush() {
     // printf("输出落盘\n");
     int ret = -1;
     // 检查持久化句柄是否有效
-    if (!g_kv_persist_handle) {
+    if (!g_kv_full_persist_handle) {
         printf("刷盘失败：持久化句柄为空\n");
         return -1;
     }
@@ -83,15 +89,15 @@ int kv_persist_flush() {
     pid_t pid = fork();
     // 重新打开文件并清空文件内容
     if(pid == 0) {
-        kv_persistence_open_write(g_kv_persist_handle);
+        kv_persistence_open_write(g_kv_full_persist_handle);
         #if ENABLE_ARRAY
-        ret = kv_persistence_save_from_container(g_kv_persist_handle, &global_array);
+        ret = kv_persistence_save_from_container(g_kv_full_persist_handle, &global_array);
         #elif ENABLE_RBTREE
-        ret = kv_persistence_save_from_container(g_kv_persist_handle, &global_rbtree);
+        ret = kv_persistence_save_from_container(g_kv_full_persist_handle, &global_rbtree);
         #elif ENABLE_HASH
-        ret = kv_persistence_save_from_container(g_kv_persist_handle, &global_hash);
+        ret = kv_persistence_save_from_container(g_kv_full_persist_handle, &global_hash);
         #elif ENABLE_SKIPLIST
-        ret = kv_persistence_save_from_container(g_kv_persist_handle, &global_skiplist);
+        ret = kv_persistence_save_from_container(g_kv_full_persist_handle, &global_skiplist);
         #endif
         if(ret == 0) {
             _exit(0);
@@ -152,62 +158,72 @@ void signal_int_hander_incr(int sig) {
 //   void *kvs_malloc(size_t size);
 //   void kvs_free(void *ptr);
 
-const char *command[] = {
-    #if ENABLE_ARRAY
-	"SET", "DEL", "MOD",
-    #endif
-    #if ENABLE_RBTREE
-	"RSET", "RDEL", "RMOD",
-    #endif
-    #if ENABLE_HASH
-	"HSET", "HDEL", "HMOD",
-    #endif
-    #if ENABLE_SKIPLIST
-    "SSET", "SDEL", "SMOD",
-    #endif
+// 服务指令集
+const char* command[] = {
+#if ENABLE_ARRAY
+    "SET", "DLE", "MOD", "GET", "EXIST",
+#endif
+#if ENABLE_RBTREE
+    "RSET", "RDEL","RMOD", "RGET", "REXIST",
+#endif
+#if ENABLE_HASH
+    "HSET", "HDEL", "HMOD", "HGET", "HEXIST",
+#endif
+#if ENABLE_SKIPLIST
+    "SSET", "SDEL", "SMOD", "SGET", "SEXIST",
+#endif
 };
-
+// 对应指令的值
 enum {
-	KVS_CMD_START = 0,
-	// array
-    #if ENABLE_ARRAY
-	KVS_CMD_SET = KVS_CMD_START,
-	KVS_CMD_DEL,
-	KVS_CMD_MOD,
-    #endif
-
-	// rbtree
-    #if ENABLE_RBTREE
-	KVS_CMD_RSET = KVS_CMD_START,
-	KVS_CMD_RDEL,
-	KVS_CMD_RMOD,
-    #endif
-
-	// hash
-    #if ENABLE_HASH
-	KVS_CMD_HSET = KVS_CMD_START,
-	KVS_CMD_HDEL,
-	KVS_CMD_HMOD,
-    #endif
-
-	// skiplist
-    #if ENABLE_SKIPLIST
-	KVS_CMD_SSET = KVS_CMD_START,
-	KVS_CMD_SDEL,
-	KVS_CMD_SMOD,
-    #endif
-	
-	KVS_CMD_COUNT,
+    KVS_CMD_START = 0,
+#if ENABLE_ARRAY
+    KVS_CMD_SET = KVS_CMD_START,
+    KVS_CMD_DEL,
+    KVS_CMD_MOD,
+    KVS_CMD_GET,
+    KVS_CMD_EXIST,
+#endif
+#if ENABLE_RBTREE
+    KVS_CMD_RSET = KVS_CMD_START,
+    KVS_CMD_RDEL,
+    KVS_CMD_RMOD,
+    KVS_CMD_RGET,
+    KVS_CMD_REXIST,
+#endif
+#if ENABLE_HASH
+    KVS_CMD_HSET = KVS_CMD_START,
+    KVS_CMD_HDEL,
+    KVS_CMD_HMOD,
+    KVS_CMD_HGET,
+    KVS_CMD_HEXIST,
+#endif
+#if ENABLE_SKIPLIST
+    KVS_CMD_SSET = KVS_CMD_START,
+    KVS_CMD_SDEL,
+    KVS_CMD_SMOD,
+    KVS_CMD_SGET,
+    KVS_CMD_SEXIST,
+#endif
+    KVS_CMD_COUNT
 };
 
+// 根据可以根据需求指定支持的指令数
+// #undef KVS_CMD_COUNT    // 覆盖枚举的常量值
+// extern int KVS_CMD_COUNT;   // 默认从机模式的指令数
+int g_kvs_cmd_count = KVS_CMD_COUNT;  // 默认从机模式的指令数
 
+// 初始化指令集，可以通过参数调用切换主机/从机
+void kvs_cmd_init(char is_master) {
+    if(is_master == 'H') {
+        g_kvs_cmd_count = 3;  // 假设主机只支持3个写指令
+        printf("主机模式初始化完成，仅支持%d个写指令\n", g_kvs_cmd_count);
+    }else {
+        g_kvs_cmd_count = KVS_CMD_COUNT;
+        printf("从机模式初始化完成，支持全%d个个指令\n", g_kvs_cmd_count);
+    }
+}
 
-const char *response[] = {
-
-};
-
-
-// 最终正确的kvs_split_token
+// 分割字符串转为指令
 int kvs_split_token(char *msg, char *tokens[]) {
     if (msg == NULL || tokens == NULL) return -1;
 
@@ -792,7 +808,7 @@ int kvs_protocol(char *msg, int length, char *response) {
     return ret;
 }
 
-
+// kv引擎
 int init_kvengine(void) {
     printf("引擎启动\n");
     pthread_mutex_init(&g_kv_mutex, NULL);
@@ -831,41 +847,42 @@ void dest_kvengine(void) {
 }
 
 #if ENABLE_FULL_PERSISTENCE
-int kv_persist_init(const char* full_filename) {
-    if(g_kv_persist_handle) {
+// 初始化全量持久化句柄
+int kv_full_persist_init(const char* full_filename) {
+    if(g_kv_full_persist_handle) {
         fprintf(stderr, "全量持久化句柄已初始化\n");
         return -1;
     }
-    g_kv_persist_handle = kv_persistence_create(full_filename);
-    if(!g_kv_persist_handle) {
+    g_kv_full_persist_handle = kv_persistence_create(full_filename);
+    if(!g_kv_full_persist_handle) {
         fprintf(stderr, "全量持久化句柄创建失败\n");
         return -1;
     }
 
     // 默认打开读文件流
-    if(kv_persistence_open_read(g_kv_persist_handle)) {
+    if(kv_persistence_open_read(g_kv_full_persist_handle)) {
         fprintf(stderr, "警告，初始化打开读文件流失败\n");
     }
 
     // 从文件中读取数据，同步到已启用的容器中
 #if ENABLE_ARRAY
-    if(kv_persistence_load_to_container(g_kv_persist_handle, &global_array)) {
+    if(kv_persistence_load_to_container(g_kv_full_persist_handle, &global_array)) {
         fprintf(stderr, "从文件中加载数据到容器失败\n");
     }
 #elif ENABLE_RBTREE
-    if(kv_persistence_load_to_container(g_kv_persist_handle, &global_rbtree)) {
+    if(kv_persistence_load_to_container(g_kv_full_persist_handle, &global_rbtree)) {
         fprintf(stderr, "从文件中加载数据到容器失败\n");
     }
 #elif ENABLE_HASH
-    if(kv_persistence_load_to_container(g_kv_persist_handle, &global_hash)) {
+    if(kv_persistence_load_to_container(g_kv_full_persist_handle, &global_hash)) {
         fprintf(stderr, "从文件中加载数据到容器失败\n");
     }
 #elif ENABLE_SKIPLIST
-    if(kv_persistence_load_to_container(g_kv_persist_handle, &global_skiplist)) {
+    if(kv_persistence_load_to_container(g_kv_full_persist_handle, &global_skiplist)) {
         fprintf(stderr, "从文件中加载数据到容器失败\n");
     }
 #else
-    (void)g_kv_persist_handle; // no container enabled
+    (void)g_kv_full_persist_handle; // no container enabled
 #endif
     // 注册信号处理
     kv_flush_sigchld_init(); // 注册 SIGCHLD，用于回收刷盘子进程
@@ -876,16 +893,18 @@ int kv_persist_init(const char* full_filename) {
 #endif
 
 #if ENABLE_FULL_PERSISTENCE
-void kv_persist_destroy() {
-    if(!g_kv_persist_handle) {
+// 销毁全量持久化句柄
+void kv_full_persist_destroy() {
+    if(!g_kv_full_persist_handle) {
         fprintf(stderr, "句柄为空，无法销毁");
     }
 
-    kv_persistence_destroy(g_kv_persist_handle);
+    kv_persistence_destroy(g_kv_full_persist_handle);
 }
 #endif
 
 #if ENABLE_INCR_PERSISTENCE
+// 初始化增量持久化句柄
 int kv_incr_persist_init(const char* incr_filename) {
     if(g_kv_incr_persist_handle) {
         fprintf(stderr, "增量持久化句柄已初始化\n");
@@ -945,10 +964,498 @@ void kv_printf(const char* key, const char* value, void* arg) {
     printf("key --> %s    value --> %s\n", key, value);
 }
 
-int main(int argc, char *argv[]) {
 
-	if (argc != 2) return -1;
 
+// 全量持久化分流函数
+int kvs_filter_protocol_persistence_full(char** tokens, int count, char* response) {
+    int length = 0;
+    if(tokens[0] == NULL || count <= 0 || response == NULL) {
+        printf("kvs_filter_protocol_persistence error\n");
+        length = sprintf(response, "ERROR\r\n");
+        return length;
+    }
+
+    // 匹配并获取指令值
+    int cmd_value = -1;
+    for(int cmd = KVS_CMD_START; cmd <  KVS_CMD_COUNT; cmd++) {
+        if(strcmp(command[cmd], tokens[0]) == 0) {
+            cmd_value = cmd;
+            break;
+        }
+    }
+
+    // printf("指令匹配到cmd_value=%d, cmd_string%s\n", cmd_value, command[cmd_value]);
+    // 判断是否为写指令
+    if(0 <= cmd_value && cmd_value <= 2) {
+        write_cmd_flag = 1;
+    }
+
+    if(cmd_value == -1) {
+        length = sprintf(response, "UNKNOWN CMD\r\n");
+        return length;
+    }
+
+    // 执行相应的指令
+    int ret = 0;
+    char *key = NULL;
+    char *value = NULL;
+
+    // 4. 按指令类型检查参数数量+空指针（核心防越界！）
+    switch(cmd_value) {
+
+// SET 类指令处理方法
+#define KVS_CONDUCT_SET(conCmdSet, container, conOpeMet)    \
+    case conCmdSet: {   \
+        if(&container == NULL) printf("container == NULL"); \
+        if (count < 3 || tokens[1] == NULL || tokens[2] == NULL) {  \
+            length = sprintf(response, "PARAM ERROR: SET需要Key和Value\r\n");   \
+            break;  \
+        }   \
+        key = tokens[1];    \
+        value = tokens[2];  \
+        ret = conOpeMet(&container ,key, value); \
+        /* SET操作返回值情况说明：
+        0设置成功/-1存在/-2不存在但出现错误/-3传递的参数出现错误  */ \
+        if (ret < 0) {  \
+            if (ret == -1) {    \
+                length = sprintf(response, "EXIST\r\n"); /* key已存在 */ \
+            } else { \
+                length = sprintf(response, "ERROR\r\n"); /* 内存失败等错误 */ \
+            }   \
+        } else if (ret == 0) {  \
+            length = sprintf(response, "OK\r\n"); /* 插入成功 */ \
+        }   \
+        break;  \
+	}
+#if ENABLE_ARRAY
+    KVS_CONDUCT_SET(KVS_CMD_SETglobal_array, kvs_array_set);
+#endif
+#if ENABLE_RBTREE
+    KVS_CONDUCT_SET(KVS_CMD_RSET, global_rbtree, kvs_rbtree_set);
+#endif
+#if ENABLE_HASH
+    KVS_CONDUCT_SET(KVS_CMD_HSET, global_hash, kvs_hash_set);
+#endif
+#if ENABLE_SKIPLIST
+    KVS_CONDUCT_SET(KVS_CMD_SSET, global_skiplist, kvs_skiplist_set);
+#endif
+#undef KVS_CONDUCT_SET
+
+
+// DEL 类指令处理方法
+#define KVS_CONDUCT_DEL(conCmdDel, container, conOpeMet) \
+    case conCmdDel: {   \
+        if (count < 2 || tokens[1] == NULL) {   \
+            length = sprintf(response, "PARAM ERROR: DEL需要Key\r\n");  \
+            break;  \
+        }   \
+        key = tokens[1];    \
+        ret = conOpeMet(&container ,key);    \
+        /* DEL 操作返回值情况说明：
+        0删除成功/-1不存在/-2错误/-3传递的参数出现错误  */ \
+        if (ret < 0) {  \
+            if (ret == -1) { \
+                length = sprintf(response, "NO EXIST\r\n"); /* key不存在 */ \
+            } else {    \
+                length = sprintf(response, "ERROR\r\n"); /* 严重错误 */ \
+            }   \
+        } else if (ret == 0) {  \
+            length = sprintf(response, "OK\r\n"); /* 删除成功 */    \
+        }   \
+        break;  \
+    }
+#if ENABLE_ARRAY
+    KVS_CONDUCT_DEL(KVS_CMD_DEL, global_array, kvs_array_del);
+#endif
+#if ENABLE_RBTREE
+    KVS_CONDUCT_DEL(KVS_CMD_RDEL, global_rbtree, kvs_rbtree_del);
+#endif
+#if ENABLE_HASH
+    KVS_CONDUCT_DEL(KVS_CMD_HDEL, global_hash, kvs_hash_del);
+#endif
+#if ENABLE_SKIPLIST
+    KVS_CONDUCT_DEL(KVS_CMD_SDEL, global_skiplist, kvs_skiplist_del);
+#endif
+#undef KVS_CONDUCT_DEL
+
+// MOD 类指令处理方法
+#define KVS_CONDUCT_MOD(conCmdMod, container, conOpeMet) \
+    case conCmdMod: {    \
+        if (count < 3 || tokens[1] == NULL || tokens[2] == NULL) {  \
+            length = sprintf(response, "PARAM ERROR: MOD需要Key和Value\r\n");   \
+            break;  \
+        }   \
+        key = tokens[1];    \
+        value = tokens[2];  \
+        ret = conOpeMet(&container ,key, value);   \
+        /* MOD 操作返回值情况说明：
+        -1 key不存在/-2 错误/-3传递的参数出现错误/0修改成功  */ \
+        if (ret < 0) {  \
+            if (ret == -1) {    \
+                length = sprintf(response, "NO EXIST\r\n"); \
+            } else {    \
+                length = sprintf(response, "ERROR\r\n");    \
+            }   \
+        } else if (ret == 0) {  \
+            length = sprintf(response, "OK\r\n");   \
+        }   \
+        break;  \
+    }
+#if ENABLE_ARRAY
+    KVS_CONDUCT_MOD(KVS_CMD_MOD, global_array, kvs_array_mod);
+#endif
+#if ENABLE_RBTREE
+    KVS_CONDUCT_MOD(KVS_CMD_RMOD, global_rbtree, kvs_rbtree_mod);
+#endif
+#if ENABLE_HASH
+    KVS_CONDUCT_MOD(KVS_CMD_HMOD, global_hash, kvs_hash_mod);
+#endif
+#if ENABLE_SKIPLIST
+    KVS_CONDUCT_MOD(KVS_CMD_SMOD, global_skiplist, kvs_skiplist_mod);
+#endif
+#undef KVS_CONDUCT_MOD
+
+// GET 类指令处理方法
+#define KVS_CONDUCT_GET(conCmdMod, container, conOpeMet)    \
+    case conCmdMod: {   \
+        if (count < 2 || tokens[1] == NULL) {   \
+            length = sprintf(response, "PARAM ERROR: GET需要Key\r\n");  \
+            break;  \
+        }   \
+        key = tokens[1];    \
+        char *result = conOpeMet(&container, key); \
+        /* GET 操作返回值情况说明：
+        NULL 参数错误或容器未初始化或key不存在，!NULL 获取成功  */ \
+        if (result == NULL) {   \
+            length = sprintf(response, "NO EXIST\r\n"); \
+        } else {    \
+            length = sprintf(response, "%s\r\n", result);   \
+        }   \
+        break;  \
+	}
+#if ENABLE_ARRAY
+    KVS_CONDUCT_GET(KVS_CMD_GET, global_array, kvs_array_get);
+#endif
+#if ENABLE_RBTREE
+    KVS_CONDUCT_GET(KVS_CMD_RGET, global_rbtree, kvs_rbtree_get);
+#endif
+#if ENABLE_HASH
+    KVS_CONDUCT_GET(KVS_CMD_HGET, global_hash, kvs_hash_get);
+#endif
+#if ENABLE_SKIPLIST
+    KVS_CONDUCT_GET(KVS_CMD_SGET, global_skiplist, kvs_skiplist_get);
+#endif
+#undef KVS_CONDUCT_GET
+
+// EXIST 类指令处理方法
+#define KVS_CONDUCT_EXIST(conCmdMod, container, conOpeMet)    \
+    case conCmdMod: {   \
+        if (count < 2 || tokens[1] == NULL) {   \
+            length = sprintf(response, "PARAM ERROR: EXIST需要Key\r\n");    \
+            break;  \
+        }   \
+        key = tokens[1];    \
+        ret = conOpeMet(&container, key);   \
+        if (ret == 0) { \
+            length = sprintf(response, "EXIST\r\n");    \
+        } else {    \
+            length = sprintf(response, "NO EXIST\r\n"); \
+        }   \
+        break;  \
+	}
+#if ENABLE_ARRAY
+    KVS_CONDUCT_EXIST(KVS_CMD_EXIST, global_array, kvs_array_exist);
+#endif
+#if ENABLE_RBTREE
+    KVS_CONDUCT_EXIST(KVS_CMD_REXIST, global_rbtree, kvs_rbtree_exist);
+#endif
+#if ENABLE_HASH
+    KVS_CONDUCT_EXIST(KVS_CMD_HEXIST, global_hash, kvs_hash_exist);
+#endif
+#if ENABLE_SKIPLIST
+    KVS_CONDUCT_EXIST(KVS_CMD_SEXIST, global_skiplist, kvs_skiplist_exist);
+#endif
+#undef KVS_CONDUCT_EXIST
+        // 处理未匹配的cmd（确保length赋值）
+        default:
+            length = sprintf(response, "UNSUPPORT CMD\r\n");
+            break;
+    }
+    // 确保response有值（兜底）
+    if (length == 0) {
+        length = sprintf(response, "UNKNOWN ERROR\r\n");
+    }
+    // printf("响应：%s", response); // 调试打印响应
+    return length; // 所有场景统一返回响应长度
+}
+
+// 全量持久化业务函数
+int kvs_full_persistence(char* msg, int length, char* response) {
+    if(!msg || !response || length <= 0) return -1;
+    // 解析指令
+    char* tokens[KVS_MAX_TOKENS]; // 指针数组
+    int count = kvs_split_token(msg, tokens);
+    if (count == -1) {
+        sprintf(response, "INVALID CMD\r\n");
+        return strlen(response);
+    }
+    // 执行全量持久化
+    int ret = kvs_filter_protocol_persistence_full(tokens, count, response);
+    // 监控写指令，达到阈值才写入文件中
+    if(write_cmd_flag) {
+        write_cmd_flag = 0;
+        ++g_kv_opreator_count;
+
+        if(g_kv_opreator_count >= KV_BUFFER_THRESHOLD) {
+            // 达到阈值，创建进程刷盘
+            int flush_ret = kv_persist_flush();
+            if(flush_ret != 0) {
+                printf("输盘失败，错误码%d\n", flush_ret);
+            }
+        }
+    }
+    return ret;
+}
+
+// 增量持久化分流函数
+int kvs_filter_protocol_persistence_incr(char** tokens, int count, char* response) {
+    int length = 0;
+    if(tokens[0] == NULL || count <= 0 || response == NULL) {
+        printf("kvs_filter_protocol_persistence error\n");
+        length = sprintf(response, "ERROR\r\n");
+        return length;
+    }
+
+    // 匹配并获取指令值
+    int cmd_value = -1;
+    for(int cmd = KVS_CMD_START; cmd <  KVS_CMD_COUNT; cmd++) {
+        if(strcmp(command[cmd], tokens[0]) == 0) {
+            cmd_value = cmd;
+            break;
+        }
+    }
+
+    if(cmd_value == -1) {
+        length = sprintf(response, "UNKNOWN CMD\r\n");
+        return length;
+    }
+
+    // 执行相应的指令
+    int ret = 0;
+    char *key = NULL;
+    char *value = NULL;
+
+    // 4. 按指令类型检查参数数量+空指针（核心防越界！）
+    switch(cmd_value) {
+
+// SET 类指令处理方法
+#define KVS_CONDUCT_SET(conCmdSet, container, conOpeMet)    \
+    case conCmdSet: {                \
+        if (count < 3 || tokens[1] == NULL || tokens[2] == NULL) {  \
+            length = sprintf(response, "PARAM ERROR: SET需要Key和Value\r\n");   \
+            break;  \
+        }   \
+        key = tokens[1];    \
+        value = tokens[2];  \
+        ret = conOpeMet(&container ,key, value); \
+        /* SET操作返回值情况说明：
+        0设置成功/-1存在/-2不存在但出现错误/-3传递的参数出现错误  */ \
+        if (ret < 0) {  \
+            if (ret == -1) {    \
+                length = sprintf(response, "EXIST\r\n"); /* key已存在 */ \
+            } else { \
+                length = sprintf(response, "ERROR\r\n"); /* 内存失败等错误 */ \
+            }   \
+        } else if (ret == 0) {  \
+            length = sprintf(response, "OK\r\n"); /* 插入成功 */ \
+        }   \
+        break;  \
+	}
+#if ENABLE_ARRAY
+    KVS_CONDUCT_SET(KVS_CMD_SETglobal_array, kvs_array_set);
+#endif
+#if ENABLE_RBTREE
+    KVS_CONDUCT_SET(KVS_CMD_RSET, global_rbtree, kvs_rbtree_set);
+#endif
+#if ENABLE_HASH
+    KVS_CONDUCT_SET(KVS_CMD_HSET, global_hash, kvs_hash_set);
+#endif
+#if ENABLE_SKIPLIST
+    KVS_CONDUCT_SET(KVS_CMD_SSET, global_skiplist, kvs_skiplist_set);
+#endif
+#undef KVS_CONDUCT_SET
+
+
+// DEL 类指令处理方法
+#define KVS_CONDUCT_DEL(conCmdDel, container, conOpeMet) \
+    case conCmdDel: {   \
+        if (count < 2 || tokens[1] == NULL) {   \
+            length = sprintf(response, "PARAM ERROR: DEL需要Key\r\n");  \
+            break;  \
+        }   \
+        key = tokens[1];    \
+        ret = conOpeMet(&container ,key);    \
+        /* DEL 操作返回值情况说明：
+        0删除成功/-1不存在/-2错误/-3传递的参数出现错误  */ \
+        if (ret < 0) {  \
+            if (ret == -1) { \
+                length = sprintf(response, "NO EXIST\r\n"); /* key不存在 */ \
+            } else {    \
+                length = sprintf(response, "ERROR\r\n"); /* 严重错误 */ \
+            }   \
+        } else if (ret == 0) {  \
+            length = sprintf(response, "OK\r\n"); /* 删除成功 */    \
+        }   \
+        break;  \
+    }
+#if ENABLE_ARRAY
+    KVS_CONDUCT_DEL(KVS_CMD_DEL, global_array, kvs_array_del);
+#endif
+#if ENABLE_RBTREE
+    KVS_CONDUCT_DEL(KVS_CMD_RDEL, global_rbtree, kvs_rbtree_del);
+#endif
+#if ENABLE_HASH
+    KVS_CONDUCT_DEL(KVS_CMD_HDEL, global_hash, kvs_hash_del);
+#endif
+#if ENABLE_SKIPLIST
+    KVS_CONDUCT_DEL(KVS_CMD_SDEL, global_skiplist, kvs_skiplist_del);
+#endif
+#undef KVS_CONDUCT_DEL
+
+// MOD 类指令处理方法
+#define KVS_CONDUCT_MOD(conCmdMod, container, conOpeMet) \
+    case conCmdMod: {    \
+        if (count < 3 || tokens[1] == NULL || tokens[2] == NULL) {  \
+            length = sprintf(response, "PARAM ERROR: MOD需要Key和Value\r\n");   \
+            break;  \
+        }   \
+        key = tokens[1];    \
+        value = tokens[2];  \
+        ret = conOpeMet(&container ,key, value);   \
+        /* MOD 操作返回值情况说明：
+        -1 key不存在/-2 错误/-3传递的参数出现错误/0修改成功  */ \
+        if (ret < 0) {  \
+            if (ret == -1) {    \
+                length = sprintf(response, "NO EXIST\r\n"); \
+            } else {    \
+                length = sprintf(response, "ERROR\r\n");    \
+            }   \
+        } else if (ret == 0) {  \
+            length = sprintf(response, "OK\r\n");   \
+        }   \
+        break;  \
+    }
+#if ENABLE_ARRAY
+    KVS_CONDUCT_MOD(KVS_CMD_MOD, global_array, kvs_array_mod);
+#endif
+#if ENABLE_RBTREE
+    KVS_CONDUCT_MOD(KVS_CMD_RMOD, global_rbtree, kvs_rbtree_mod);
+#endif
+#if ENABLE_HASH
+    KVS_CONDUCT_MOD(KVS_CMD_HMOD, global_hash, kvs_hash_mod);
+#endif
+#if ENABLE_SKIPLIST
+    KVS_CONDUCT_MOD(KVS_CMD_SMOD, global_skiplist, kvs_skiplist_mod);
+#endif
+#undef KVS_CONDUCT_MOD
+
+// GET 类指令处理方法
+#define KVS_CONDUCT_GET(conCmdMod, container, conOpeMet)    \
+    case conCmdMod: {   \
+        if (count < 2 || tokens[1] == NULL) {   \
+            length = sprintf(response, "PARAM ERROR: GET需要Key\r\n");  \
+            break;  \
+        }   \
+        key = tokens[1];    \
+        char *result = conOpeMet(&container, key); \
+        /* GET 操作返回值情况说明：
+        NULL 参数错误或容器未初始化或key不存在，!NULL 获取成功  */ \
+        if (result == NULL) {   \
+            length = sprintf(response, "NO EXIST\r\n"); \
+        } else {    \
+            length = sprintf(response, "%s\r\n", result);   \
+        }   \
+        break;  \
+	}
+#if ENABLE_ARRAY
+    KVS_CONDUCT_GET(KVS_CMD_GET, global_array, kvs_array_get);
+#endif
+#if ENABLE_RBTREE
+    KVS_CONDUCT_GET(KVS_CMD_RGET, global_rbtree, kvs_rbtree_get);
+#endif
+#if ENABLE_HASH
+    KVS_CONDUCT_GET(KVS_CMD_HGET, global_hash, kvs_hash_get);
+#endif
+#if ENABLE_SKIPLIST
+    KVS_CONDUCT_GET(KVS_CMD_SGET, global_skiplist, kvs_skiplist_get);
+#endif
+#undef KVS_CONDUCT_GET
+
+// EXIST 类指令处理方法
+#define KVS_CONDUCT_EXIST(conCmdMod, container, conOpeMet)    \
+    case conCmdMod: {   \
+        if (count < 2 || tokens[1] == NULL) {   \
+            length = sprintf(response, "PARAM ERROR: EXIST需要Key\r\n");    \
+            break;  \
+        }   \
+        key = tokens[1];    \
+        ret = conOpeMet(&container, key);   \
+        if (ret == 0) { \
+            length = sprintf(response, "EXIST\r\n");    \
+        } else {    \
+            length = sprintf(response, "NO EXIST\r\n"); \
+        }   \
+        break;  \
+	}
+#if ENABLE_ARRAY
+    KVS_CONDUCT_EXIST(KVS_CMD_EXIST, global_array, kvs_array_exist);
+#endif
+#if ENABLE_RBTREE
+    KVS_CONDUCT_EXIST(KVS_CMD_REXIST, global_rbtree, kvs_rbtree_exist);
+#endif
+#if ENABLE_HASH
+    KVS_CONDUCT_EXIST(KVS_CMD_HEXIST, global_hash, kvs_hash_exist);
+#endif
+#if ENABLE_SKIPLIST
+    KVS_CONDUCT_EXIST(KVS_CMD_SEXIST, global_skiplist, kvs_skiplist_exist);
+#endif
+#undef KVS_CONDUCT_EXIST
+        // 处理未匹配的cmd（确保length赋值）
+        default:
+            length = sprintf(response, "UNSUPPORT CMD\r\n");
+            break;
+    }
+    // 确保response有值（兜底）
+    if (length == 0) {
+        length = sprintf(response, "UNKNOWN ERROR\r\n");
+    }
+
+    // 增量持久化处理写指令
+    if(0 <= cmd_value && cmd_value <= 2 && ret == 0) {
+        // 写指令操作成功，将增量指令追加写入
+        kv_incr_persistrence_app(g_kv_incr_persist_handle, tokens[0], tokens[1], tokens[2]);
+    }
+    // printf("响应：%s", response); // 调试打印响应
+    return length; // 所有场景统一返回响应长度
+}
+
+// 增量持久化业务函数
+int kvs_incr_persistence(char* msg, int length, char* response) {
+    if(!msg || !response || length <= 0) return -1;
+    // 解析指令
+    char* tokens[KVS_MAX_TOKENS]; // 指针数组
+    int count = kvs_split_token(msg, tokens);
+    if (count == -1) {
+        sprintf(response, "INVALID CMD\r\n");
+        return strlen(response);
+    }
+    // 执行增量持久化
+    int ret = kvs_filter_protocol_persistence_incr(tokens, count, response);
+    return ret;
+}
+
+// 持久化层展示函数
+void display_persistence(char modther) {
     // 初始化内存池
     #if ENABLE_MEMPOOL
         global_mempool = KVS_L2_ALLOC_GET(16, 2, 4);
@@ -958,67 +1465,856 @@ int main(int argc, char *argv[]) {
         //     printf("全局内存池成功%p\n", global_mempool);
         // }
     #endif
-
-    // 连接读服
-    char* read_ip = "192.168.232.137";
-    uint32_t read_port = 8000;
-    ntyco_sync_init(read_ip, read_port, 3, 3);
-    // sleep(3);
-    char send_char[] = "RSET shi 22\r\n";
-    int send_ret = ntyco_sync_send(send_char, strlen(send_char));
-    // if (send_ret == 0) {
-    //     printf("写端：同步指令发送成功 → %s", send_char);
-    // } else {
-    //     printf("写端：同步指令发送失败！ret=%d\n", send_ret);
-    //     perror("send error");
-    // }
-	int port = atoi(argv[1]);
-
-	init_kvengine();
-    #if ENABLE_FULL_PERSISTENCE
-    kv_persist_init(g_full_filename);
-    #endif
-    #if ENABLE_INCR_PERSISTENCE
-    if(kv_incr_persist_init(g_incr_filename)) {
-        printf("增量持久化句柄初始化失败");
+    // 初始服务端
+    uint16_t port = 2000;
+    // 初始化容器
+    if(kvs_container_create(&global_rbtree) != 0) {
+        printf("容器创建失败\n");
+        return;
     }
+    // printf("容器创建成功\n");
+
+    if(modther == 'F') {
+        // 初始化全量持久化句柄
+        kv_full_persist_init(g_full_filename);
+        
+        // 启动服务器服务
+    #if (NETWORK_SELECT == NETWORK_REACTOR)
+        reactor_start(port, kvs_full_persistence);
+    #elif (NETWORK_SELECT == NETWORK_URING)
+        uring_start(port, kvs_full_persistence);
+    #elif (NETWORK_SELECT == NETWORK_NTYCO)
+        ntyco_start(port, kvs_full_persistence);
     #endif
-    // 将容器中的数据同步到读服
-    // kv_persistence_load_to_container((kvs_container_t*)&global_rbtree, kv_send_read_server, NULL);
-
-    // 打印容器数据（根据启用的容器类型选择全局容器）
-// #if ENABLE_ARRAY
-//     kvs_container_foreach((kvs_container_t*)&global_array, kv_printf, NULL);
-// #elif ENABLE_RBTREE
-//     kvs_container_foreach((kvs_container_t*)&global_rbtree, kv_printf, NULL);
-// #elif ENABLE_HASH
-//     kvs_container_foreach((kvs_container_t*)&global_hash, kv_printf, NULL);
-// #elif ENABLE_SKIPLIST
-//     kvs_container_foreach((kvs_container_t*)&global_skiplist, kv_printf, NULL);
-// #else
-//     // no container enabled
-// #endif
-	
-
-#if (NETWORK_SELECT == NETWORK_REACTOR)
-	reactor_start(port, kvs_protocol);  //
-#elif (NETWORK_SELECT == NETWORK_URING)
-	uring_start(port, kvs_protocol);
-#elif (NETWORK_SELECT == NETWORK_NTYCO)
-	ntyco_start(port, kvs_protocol);
-#endif
-
-	dest_kvengine();
-#if ENABLE_FULL_PERSISTENCE
-    kv_persist_destroy();
+    }else if(modther == 'I') {
+        // 初始化增量持久化句柄
+        kv_incr_persist_init(g_incr_filename);
+        // 启动服务器服务
+    #if (NETWORK_SELECT == NETWORK_REACTOR)
+        reactor_start(port, kvs_full_persistence);
+    #elif (NETWORK_SELECT == NETWORK_URING)
+        uring_start(port, kvs_full_persistence);
+    #elif (NETWORK_SELECT == NETWORK_NTYCO)
+        ntyco_start(port, kvs_incr_persistence);
     #endif
-#if ENABLE_INCR_PERSISTENCE
-    kv_incr_persist_destroy();
-#endif
-
-#if ENABLE_MEMPOOL
+    }
+    
+    #if ENABLE_MEMPOOL
     kvs_l2_alloc_destroy(global_mempool);
-#endif
+    #endif
+    // 销毁容器
+    kv_full_persist_destroy();
 }
 
+// 普通指令分流（无持久化）
+int kvs_filter_protocol_(char** tokens, int count, char* response) {
+    int length = 0;
+    if(tokens[0] == NULL || count <= 0 || response == NULL) {
+        printf("kvs_filter_protocol_persistence error\n");
+        length = sprintf(response, "ERROR\r\n");
+        return length;
+    }
 
+    // 匹配并获取指令值
+    int cmd_value = -1;
+    for(int cmd = KVS_CMD_START; cmd <  KVS_CMD_COUNT; cmd++) {
+        if(strcmp(command[cmd], tokens[0]) == 0) {
+            cmd_value = cmd;
+            break;
+        }
+    }
+
+    if(cmd_value == -1) {
+        length = sprintf(response, "UNKNOWN CMD\r\n");
+        return length;
+    }
+
+    // 执行相应的指令
+    int ret = 0;
+    char *key = NULL;
+    char *value = NULL;
+
+    // 4. 按指令类型检查参数数量+空指针（核心防越界！）
+    switch(cmd_value) {
+
+// SET 类指令处理方法
+#define KVS_CONDUCT_SET(conCmdSet, container, conOpeMet)    \
+    case conCmdSet: {   \
+        if(&container == NULL) printf("container == NULL"); \
+        if (count < 3 || tokens[1] == NULL || tokens[2] == NULL) {  \
+            length = sprintf(response, "PARAM ERROR: SET需要Key和Value\r\n");   \
+            break;  \
+        }   \
+        key = tokens[1];    \
+        value = tokens[2];  \
+        ret = conOpeMet(&container ,key, value); \
+        /* SET操作返回值情况说明：
+        0设置成功/-1存在/-2不存在但出现错误/-3传递的参数出现错误  */ \
+        if (ret < 0) {  \
+            if (ret == -1) {    \
+                length = sprintf(response, "EXIST\r\n"); /* key已存在 */ \
+            } else { \
+                length = sprintf(response, "ERROR\r\n"); /* 内存失败等错误 */ \
+            }   \
+        } else if (ret == 0) {  \
+            length = sprintf(response, "OK\r\n"); /* 插入成功 */ \
+        }   \
+        break;  \
+	}
+#if ENABLE_ARRAY
+    KVS_CONDUCT_SET(KVS_CMD_SETglobal_array, kvs_array_set);
+#endif
+#if ENABLE_RBTREE
+    KVS_CONDUCT_SET(KVS_CMD_RSET, global_rbtree, kvs_rbtree_set);
+#endif
+#if ENABLE_HASH
+    KVS_CONDUCT_SET(KVS_CMD_HSET, global_hash, kvs_hash_set);
+#endif
+#if ENABLE_SKIPLIST
+    KVS_CONDUCT_SET(KVS_CMD_SSET, global_skiplist, kvs_skiplist_set);
+#endif
+#undef KVS_CONDUCT_SET
+
+
+// DEL 类指令处理方法
+#define KVS_CONDUCT_DEL(conCmdDel, container, conOpeMet) \
+    case conCmdDel: {   \
+        if (count < 2 || tokens[1] == NULL) {   \
+            length = sprintf(response, "PARAM ERROR: DEL需要Key\r\n");  \
+            break;  \
+        }   \
+        key = tokens[1];    \
+        ret = conOpeMet(&container ,key);    \
+        /* DEL 操作返回值情况说明：
+        0删除成功/-1不存在/-2错误/-3传递的参数出现错误  */ \
+        if (ret < 0) {  \
+            if (ret == -1) { \
+                length = sprintf(response, "NO EXIST\r\n"); /* key不存在 */ \
+            } else {    \
+                length = sprintf(response, "ERROR\r\n"); /* 严重错误 */ \
+            }   \
+        } else if (ret == 0) {  \
+            length = sprintf(response, "OK\r\n"); /* 删除成功 */    \
+        }   \
+        break;  \
+    }
+#if ENABLE_ARRAY
+    KVS_CONDUCT_DEL(KVS_CMD_DEL, global_array, kvs_array_del);
+#endif
+#if ENABLE_RBTREE
+    KVS_CONDUCT_DEL(KVS_CMD_RDEL, global_rbtree, kvs_rbtree_del);
+#endif
+#if ENABLE_HASH
+    KVS_CONDUCT_DEL(KVS_CMD_HDEL, global_hash, kvs_hash_del);
+#endif
+#if ENABLE_SKIPLIST
+    KVS_CONDUCT_DEL(KVS_CMD_SDEL, global_skiplist, kvs_skiplist_del);
+#endif
+#undef KVS_CONDUCT_DEL
+
+// MOD 类指令处理方法
+#define KVS_CONDUCT_MOD(conCmdMod, container, conOpeMet) \
+    case conCmdMod: {    \
+        if (count < 3 || tokens[1] == NULL || tokens[2] == NULL) {  \
+            length = sprintf(response, "PARAM ERROR: MOD需要Key和Value\r\n");   \
+            break;  \
+        }   \
+        key = tokens[1];    \
+        value = tokens[2];  \
+        ret = conOpeMet(&container ,key, value);   \
+        /* MOD 操作返回值情况说明：
+        -1 key不存在/-2 错误/-3传递的参数出现错误/0修改成功  */ \
+        if (ret < 0) {  \
+            if (ret == -1) {    \
+                length = sprintf(response, "NO EXIST\r\n"); \
+            } else {    \
+                length = sprintf(response, "ERROR\r\n");    \
+            }   \
+        } else if (ret == 0) {  \
+            length = sprintf(response, "OK\r\n");   \
+        }   \
+        break;  \
+    }
+#if ENABLE_ARRAY
+    KVS_CONDUCT_MOD(KVS_CMD_MOD, global_array, kvs_array_mod);
+#endif
+#if ENABLE_RBTREE
+    KVS_CONDUCT_MOD(KVS_CMD_RMOD, global_rbtree, kvs_rbtree_mod);
+#endif
+#if ENABLE_HASH
+    KVS_CONDUCT_MOD(KVS_CMD_HMOD, global_hash, kvs_hash_mod);
+#endif
+#if ENABLE_SKIPLIST
+    KVS_CONDUCT_MOD(KVS_CMD_SMOD, global_skiplist, kvs_skiplist_mod);
+#endif
+#undef KVS_CONDUCT_MOD
+
+// GET 类指令处理方法
+#define KVS_CONDUCT_GET(conCmdMod, container, conOpeMet)    \
+    case conCmdMod: {   \
+        if (count < 2 || tokens[1] == NULL) {   \
+            length = sprintf(response, "PARAM ERROR: GET需要Key\r\n");  \
+            break;  \
+        }   \
+        key = tokens[1];    \
+        char *result = conOpeMet(&container, key); \
+        /* GET 操作返回值情况说明：
+        NULL 参数错误或容器未初始化或key不存在，!NULL 获取成功  */ \
+        if (result == NULL) {   \
+            length = sprintf(response, "NO EXIST\r\n"); \
+        } else {    \
+            length = sprintf(response, "%s\r\n", result);   \
+        }   \
+        break;  \
+	}
+#if ENABLE_ARRAY
+    KVS_CONDUCT_GET(KVS_CMD_GET, global_array, kvs_array_get);
+#endif
+#if ENABLE_RBTREE
+    KVS_CONDUCT_GET(KVS_CMD_RGET, global_rbtree, kvs_rbtree_get);
+#endif
+#if ENABLE_HASH
+    KVS_CONDUCT_GET(KVS_CMD_HGET, global_hash, kvs_hash_get);
+#endif
+#if ENABLE_SKIPLIST
+    KVS_CONDUCT_GET(KVS_CMD_SGET, global_skiplist, kvs_skiplist_get);
+#endif
+#undef KVS_CONDUCT_GET
+
+// EXIST 类指令处理方法
+#define KVS_CONDUCT_EXIST(conCmdMod, container, conOpeMet)    \
+    case conCmdMod: {   \
+        if (count < 2 || tokens[1] == NULL) {   \
+            length = sprintf(response, "PARAM ERROR: EXIST需要Key\r\n");    \
+            break;  \
+        }   \
+        key = tokens[1];    \
+        ret = conOpeMet(&container, key);   \
+        if (ret == 0) { \
+            length = sprintf(response, "EXIST\r\n");    \
+        } else {    \
+            length = sprintf(response, "NO EXIST\r\n"); \
+        }   \
+        break;  \
+	}
+#if ENABLE_ARRAY
+    KVS_CONDUCT_EXIST(KVS_CMD_EXIST, global_array, kvs_array_exist);
+#endif
+#if ENABLE_RBTREE
+    KVS_CONDUCT_EXIST(KVS_CMD_REXIST, global_rbtree, kvs_rbtree_exist);
+#endif
+#if ENABLE_HASH
+    KVS_CONDUCT_EXIST(KVS_CMD_HEXIST, global_hash, kvs_hash_exist);
+#endif
+#if ENABLE_SKIPLIST
+    KVS_CONDUCT_EXIST(KVS_CMD_SEXIST, global_skiplist, kvs_skiplist_exist);
+#endif
+#undef KVS_CONDUCT_EXIST
+        // 处理未匹配的cmd（确保length赋值）
+        default:
+            length = sprintf(response, "UNSUPPORT CMD\r\n");
+            break;
+    }
+    // 确保response有值（兜底）
+    if (length == 0) {
+        length = sprintf(response, "UNKNOWN ERROR\r\n");
+    }
+    // printf("响应：%s", response); // 调试打印响应
+    return length; // 所有场景统一返回响应长度
+}
+
+// 普通业务函数
+int kvs_protocol_(char* msg, int length, char* response) {
+    if(!msg || !response || length <= 0) return -1;
+    // 解析指令
+    char* tokens[KVS_MAX_TOKENS]; // 指针数组
+    int count = kvs_split_token(msg, tokens);
+    if (count == -1) {
+        return sprintf(response, "INVALID CMD\r\n");
+    }
+    return kvs_filter_protocol_(tokens, count, response);
+}
+
+// 单机空白对照
+void display_store(char modther) {
+    // 初始化内存池
+    #if ENABLE_MEMPOOL
+        global_mempool = KVS_L2_ALLOC_GET(16, 2, 4);
+        // if(!global_mempool) {
+        //     printf("全局内存池为空\n");
+        // }else {
+        //     printf("全局内存池成功%p\n", global_mempool);
+        // }
+    #endif
+    // 初始服务端
+    uint16_t port = 2000;
+    // 初始化容器
+    if(kvs_container_create(&global_rbtree) != 0) {
+        printf("容器创建失败\n");
+        return;
+    }
+    // printf("容器创建成功\n");
+
+    // 启动服务器服务
+    #if (NETWORK_SELECT == NETWORK_REACTOR)
+        reactor_start(port, kvs_protocol_);
+    #elif (NETWORK_SELECT == NETWORK_URING)
+        uring_start(port, kvs_protocol_);
+    #elif (NETWORK_SELECT == NETWORK_NTYCO)
+        ntyco_start(port, kvs_protocol_);
+    #endif
+    
+    
+    // 销毁容器
+    kv_full_persist_destroy();
+    #if ENABLE_MEMPOOL
+    kvs_l2_alloc_destroy(global_mempool);
+    #endif
+}
+
+// 主机执行流
+int kvs_filter_protocol_host(char** tokens, int count, char* response, int* is_success) {
+    int length = 0;
+    if(tokens[0] == NULL || count <= 0 || response == NULL) {
+        printf("kvs_filter_protocol_persistence error\n");
+        length = sprintf(response, "ERROR\r\n");
+        return length;
+    }
+
+    // 默认初始化执行失败
+    is_success = KVS_EXEC_FAIL;
+
+    // 匹配并获取指令值
+    int cmd_value = -1;
+    for(int cmd = KVS_CMD_START; cmd <  KVS_CMD_COUNT; cmd++) {
+        if(strcmp(command[cmd], tokens[0]) == 0) {
+            cmd_value = cmd;
+            break;
+        }
+    }
+
+    if(cmd_value == -1) {
+        length = sprintf(response, "UNKNOWN CMD\r\n");
+        return length;
+    }
+
+    // 执行相应的指令
+    int ret = 0;
+    char *key = NULL;
+    char *value = NULL;
+
+    // 4. 按指令类型检查参数数量+空指针（核心防越界！）
+    switch(cmd_value) {
+
+// SET 类指令处理方法
+#define KVS_CONDUCT_SET(conCmdSet, container, conOpeMet)    \
+    case conCmdSet: {   \
+        if(&container == NULL) printf("container == NULL"); \
+        if (count < 3 || tokens[1] == NULL || tokens[2] == NULL) {  \
+            length = sprintf(response, "PARAM ERROR: SET需要Key和Value\r\n");   \
+            break;  \
+        }   \
+        key = tokens[1];    \
+        value = tokens[2];  \
+        ret = conOpeMet(&container ,key, value); \
+        /* SET操作返回值情况说明：
+        0设置成功/-1存在/-2不存在但出现错误/-3传递的参数出现错误  */ \
+        if (ret < 0) {  \
+            if (ret == -1) {    \
+                length = sprintf(response, "EXIST\r\n"); /* key已存在 */ \
+            } else { \
+                length = sprintf(response, "ERROR\r\n"); /* 内存失败等错误 */ \
+            }   \
+        } else if (ret == 0) {  \
+            *is_success = KVS_EXEC_SUCCESS;  \
+            length = sprintf(response, "OK\r\n"); /* 插入成功 */ \
+        }   \
+        break;  \
+	}
+#if ENABLE_ARRAY
+    KVS_CONDUCT_SET(KVS_CMD_SETglobal_array, kvs_array_set);
+#endif
+#if ENABLE_RBTREE
+    KVS_CONDUCT_SET(KVS_CMD_RSET, global_rbtree, kvs_rbtree_set);
+#endif
+#if ENABLE_HASH
+    KVS_CONDUCT_SET(KVS_CMD_HSET, global_hash, kvs_hash_set);
+#endif
+#if ENABLE_SKIPLIST
+    KVS_CONDUCT_SET(KVS_CMD_SSET, global_skiplist, kvs_skiplist_set);
+#endif
+#undef KVS_CONDUCT_SET
+
+
+// DEL 类指令处理方法
+#define KVS_CONDUCT_DEL(conCmdDel, container, conOpeMet) \
+    case conCmdDel: {   \
+        if (count < 2 || tokens[1] == NULL) {   \
+            length = sprintf(response, "PARAM ERROR: DEL需要Key\r\n");  \
+            break;  \
+        }   \
+        key = tokens[1];    \
+        ret = conOpeMet(&container ,key);    \
+        /* DEL 操作返回值情况说明：
+        0删除成功/-1不存在/-2错误/-3传递的参数出现错误  */ \
+        if (ret < 0) {  \
+            if (ret == -1) { \
+                length = sprintf(response, "NO EXIST\r\n"); /* key不存在 */ \
+            } else {    \
+                length = sprintf(response, "ERROR\r\n"); /* 严重错误 */ \
+            }   \
+        } else if (ret == 0) {  \
+            *is_success = KVS_EXEC_SUCCESS;  \
+            length = sprintf(response, "OK\r\n"); /* 删除成功 */    \
+        }   \
+        break;  \
+    }
+#if ENABLE_ARRAY
+    KVS_CONDUCT_DEL(KVS_CMD_DEL, global_array, kvs_array_del);
+#endif
+#if ENABLE_RBTREE
+    KVS_CONDUCT_DEL(KVS_CMD_RDEL, global_rbtree, kvs_rbtree_del);
+#endif
+#if ENABLE_HASH
+    KVS_CONDUCT_DEL(KVS_CMD_HDEL, global_hash, kvs_hash_del);
+#endif
+#if ENABLE_SKIPLIST
+    KVS_CONDUCT_DEL(KVS_CMD_SDEL, global_skiplist, kvs_skiplist_del);
+#endif
+#undef KVS_CONDUCT_DEL
+
+// MOD 类指令处理方法
+#define KVS_CONDUCT_MOD(conCmdMod, container, conOpeMet) \
+    case conCmdMod: {    \
+        if (count < 3 || tokens[1] == NULL || tokens[2] == NULL) {  \
+            length = sprintf(response, "PARAM ERROR: MOD需要Key和Value\r\n");   \
+            break;  \
+        }   \
+        key = tokens[1];    \
+        value = tokens[2];  \
+        ret = conOpeMet(&container ,key, value);   \
+        /* MOD 操作返回值情况说明：
+        -1 key不存在/-2 错误/-3传递的参数出现错误/0修改成功  */ \
+        if (ret < 0) {  \
+            if (ret == -1) {    \
+                length = sprintf(response, "NO EXIST\r\n"); \
+            } else {    \
+                length = sprintf(response, "ERROR\r\n");    \
+            }   \
+        } else if (ret == 0) {  \
+            *is_success = KVS_EXEC_SUCCESS;  \
+            length = sprintf(response, "OK\r\n");   \
+        }   \
+        break;  \
+    }
+#if ENABLE_ARRAY
+    KVS_CONDUCT_MOD(KVS_CMD_MOD, global_array, kvs_array_mod);
+#endif
+#if ENABLE_RBTREE
+    KVS_CONDUCT_MOD(KVS_CMD_RMOD, global_rbtree, kvs_rbtree_mod);
+#endif
+#if ENABLE_HASH
+    KVS_CONDUCT_MOD(KVS_CMD_HMOD, global_hash, kvs_hash_mod);
+#endif
+#if ENABLE_SKIPLIST
+    KVS_CONDUCT_MOD(KVS_CMD_SMOD, global_skiplist, kvs_skiplist_mod);
+#endif
+#undef KVS_CONDUCT_MOD
+        // 处理未匹配的cmd（确保length赋值）
+        default:
+            length = sprintf(response, "UNSUPPORT CMD\r\n");
+            break;
+    }
+    // 确保response有值（兜底）
+    if (length == 0) {
+        length = sprintf(response, "UNKNOWN ERROR\r\n");
+    }
+    // printf("响应：%s", response); // 调试打印响应
+    return length; // 所有场景统一返回响应长度
+}
+
+// 主机业务执行函数
+int kvs_protocol_host(char* msg, int length, char* response) {
+    if(!msg || !response || length <= 0) return -1;
+    // 拷贝一份数据
+    char msg_copy[1024] = {0};
+    strncpy(msg_copy, msg, length);
+
+    // 解析指令
+    char* tokens[KVS_MAX_TOKENS]; // 指针数组
+    int count = kvs_split_token(msg, tokens);
+    if (count == -1) {
+        return sprintf(response, "INVALID CMD\r\n");
+    }
+
+    int* is_success = (int*)kvs_malloc(sizeof(int));
+    int result = kvs_filter_protocol_host(tokens, count, response, is_success);
+    if(*is_success) {
+        // 将数据同步到从机
+        sync_data_to_slaves(msg_copy, length);
+    }
+    kvs_free(is_success);
+    return result;
+}
+
+// 主机程序
+void host_program(char modther) {
+    // 初始化主机机指令集
+    kvs_cmd_init(modther);
+    // 初始化内存池
+    #if ENABLE_MEMPOOL
+        global_mempool = KVS_L2_ALLOC_GET(16, 2, 4);
+        // if(!global_mempool) {
+        //     printf("全局内存池为空\n");
+        // }else {
+        //     printf("全局内存池成功%p\n", global_mempool);
+        // }
+    #endif
+    // 初始服务端
+    uint16_t port = 2000;
+    // 初始化容器
+    if(kvs_container_create(&global_rbtree) != 0) {
+        printf("容器创建失败\n");
+        return;
+    }
+    // printf("容器创建成功\n");
+
+    // 启动服务器服务
+    #if (NETWORK_SELECT == NETWORK_REACTOR)
+        reactor_start(port, kvs_protocol_);
+    #elif (NETWORK_SELECT == NETWORK_URING)
+        uring_start(port, kvs_protocol_);
+    #elif (NETWORK_SELECT == NETWORK_NTYCO)
+        host_ntyco_start(port, kvs_protocol_host);
+    #endif
+    
+    
+    // 销毁容器
+    kv_full_persist_destroy();
+    #if ENABLE_MEMPOOL
+    kvs_l2_alloc_destroy(global_mempool);
+    #endif
+}
+
+// 从机执行流
+int kvs_filter_protocol_slave(char** tokens, int count, char* response) {
+    int length = 0;
+    if(tokens[0] == NULL || count <= 0 || response == NULL) {
+        printf("kvs_filter_protocol_persistence error\n");
+        length = sprintf(response, "ERROR\r\n");
+        return length;
+    }
+
+    // 匹配并获取指令值
+    int cmd_value = -1;
+    for(int cmd = KVS_CMD_START; cmd <  KVS_CMD_COUNT; cmd++) {
+        if(strcmp(command[cmd], tokens[0]) == 0) {
+            cmd_value = cmd;
+            break;
+        }
+    }
+
+    if(cmd_value == -1) {
+        length = sprintf(response, "UNKNOWN CMD\r\n");
+        return length;
+    }
+
+    // 执行相应的指令
+    int ret = 0;
+    char *key = NULL;
+    char *value = NULL;
+
+    // 4. 按指令类型检查参数数量+空指针（核心防越界！）
+    switch(cmd_value) {
+
+// SET 类指令处理方法
+#define KVS_CONDUCT_SET(conCmdSet, container, conOpeMet)    \
+    case conCmdSet: {   \
+        if(&container == NULL) printf("container == NULL"); \
+        if (count < 3 || tokens[1] == NULL || tokens[2] == NULL) {  \
+            length = sprintf(response, "PARAM ERROR: SET需要Key和Value\r\n");   \
+            break;  \
+        }   \
+        key = tokens[1];    \
+        value = tokens[2];  \
+        ret = conOpeMet(&container ,key, value); \
+        /* SET操作返回值情况说明：
+        0设置成功/-1存在/-2不存在但出现错误/-3传递的参数出现错误  */ \
+        if (ret < 0) {  \
+            if (ret == -1) {    \
+                length = sprintf(response, "EXIST\r\n"); /* key已存在 */ \
+            } else { \
+                length = sprintf(response, "ERROR\r\n"); /* 内存失败等错误 */ \
+            }   \
+        } else if (ret == 0) {  \
+            length = sprintf(response, "OK\r\n"); /* 插入成功 */ \
+        }   \
+        break;  \
+	}
+#if ENABLE_ARRAY
+    KVS_CONDUCT_SET(KVS_CMD_SETglobal_array, kvs_array_set);
+#endif
+#if ENABLE_RBTREE
+    KVS_CONDUCT_SET(KVS_CMD_RSET, global_rbtree, kvs_rbtree_set);
+#endif
+#if ENABLE_HASH
+    KVS_CONDUCT_SET(KVS_CMD_HSET, global_hash, kvs_hash_set);
+#endif
+#if ENABLE_SKIPLIST
+    KVS_CONDUCT_SET(KVS_CMD_SSET, global_skiplist, kvs_skiplist_set);
+#endif
+#undef KVS_CONDUCT_SET
+
+
+// DEL 类指令处理方法
+#define KVS_CONDUCT_DEL(conCmdDel, container, conOpeMet) \
+    case conCmdDel: {   \
+        if (count < 2 || tokens[1] == NULL) {   \
+            length = sprintf(response, "PARAM ERROR: DEL需要Key\r\n");  \
+            break;  \
+        }   \
+        key = tokens[1];    \
+        ret = conOpeMet(&container ,key);    \
+        /* DEL 操作返回值情况说明：
+        0删除成功/-1不存在/-2错误/-3传递的参数出现错误  */ \
+        if (ret < 0) {  \
+            if (ret == -1) { \
+                length = sprintf(response, "NO EXIST\r\n"); /* key不存在 */ \
+            } else {    \
+                length = sprintf(response, "ERROR\r\n"); /* 严重错误 */ \
+            }   \
+        } else if (ret == 0) {  \
+            length = sprintf(response, "OK\r\n"); /* 删除成功 */    \
+        }   \
+        break;  \
+    }
+#if ENABLE_ARRAY
+    KVS_CONDUCT_DEL(KVS_CMD_DEL, global_array, kvs_array_del);
+#endif
+#if ENABLE_RBTREE
+    KVS_CONDUCT_DEL(KVS_CMD_RDEL, global_rbtree, kvs_rbtree_del);
+#endif
+#if ENABLE_HASH
+    KVS_CONDUCT_DEL(KVS_CMD_HDEL, global_hash, kvs_hash_del);
+#endif
+#if ENABLE_SKIPLIST
+    KVS_CONDUCT_DEL(KVS_CMD_SDEL, global_skiplist, kvs_skiplist_del);
+#endif
+#undef KVS_CONDUCT_DEL
+
+// MOD 类指令处理方法
+#define KVS_CONDUCT_MOD(conCmdMod, container, conOpeMet) \
+    case conCmdMod: {    \
+        if (count < 3 || tokens[1] == NULL || tokens[2] == NULL) {  \
+            length = sprintf(response, "PARAM ERROR: MOD需要Key和Value\r\n");   \
+            break;  \
+        }   \
+        key = tokens[1];    \
+        value = tokens[2];  \
+        ret = conOpeMet(&container ,key, value);   \
+        /* MOD 操作返回值情况说明：
+        -1 key不存在/-2 错误/-3传递的参数出现错误/0修改成功  */ \
+        if (ret < 0) {  \
+            if (ret == -1) {    \
+                length = sprintf(response, "NO EXIST\r\n"); \
+            } else {    \
+                length = sprintf(response, "ERROR\r\n");    \
+            }   \
+        } else if (ret == 0) {  \
+            length = sprintf(response, "OK\r\n");   \
+        }   \
+        break;  \
+    }
+#if ENABLE_ARRAY
+    KVS_CONDUCT_MOD(KVS_CMD_MOD, global_array, kvs_array_mod);
+#endif
+#if ENABLE_RBTREE
+    KVS_CONDUCT_MOD(KVS_CMD_RMOD, global_rbtree, kvs_rbtree_mod);
+#endif
+#if ENABLE_HASH
+    KVS_CONDUCT_MOD(KVS_CMD_HMOD, global_hash, kvs_hash_mod);
+#endif
+#if ENABLE_SKIPLIST
+    KVS_CONDUCT_MOD(KVS_CMD_SMOD, global_skiplist, kvs_skiplist_mod);
+#endif
+#undef KVS_CONDUCT_MOD
+
+// GET 类指令处理方法
+#define KVS_CONDUCT_GET(conCmdMod, container, conOpeMet)    \
+    case conCmdMod: {   \
+        if (count < 2 || tokens[1] == NULL) {   \
+            length = sprintf(response, "PARAM ERROR: GET需要Key\r\n");  \
+            break;  \
+        }   \
+        key = tokens[1];    \
+        char *result = conOpeMet(&container, key); \
+        /* GET 操作返回值情况说明：
+        NULL 参数错误或容器未初始化或key不存在，!NULL 获取成功  */ \
+        if (result == NULL) {   \
+            length = sprintf(response, "NO EXIST\r\n"); \
+        } else {    \
+            length = sprintf(response, "%s\r\n", result);   \
+        }   \
+        break;  \
+	}
+#if ENABLE_ARRAY
+    KVS_CONDUCT_GET(KVS_CMD_GET, global_array, kvs_array_get);
+#endif
+#if ENABLE_RBTREE
+    KVS_CONDUCT_GET(KVS_CMD_RGET, global_rbtree, kvs_rbtree_get);
+#endif
+#if ENABLE_HASH
+    KVS_CONDUCT_GET(KVS_CMD_HGET, global_hash, kvs_hash_get);
+#endif
+#if ENABLE_SKIPLIST
+    KVS_CONDUCT_GET(KVS_CMD_SGET, global_skiplist, kvs_skiplist_get);
+#endif
+#undef KVS_CONDUCT_GET
+
+// EXIST 类指令处理方法
+#define KVS_CONDUCT_EXIST(conCmdMod, container, conOpeMet)    \
+    case conCmdMod: {   \
+        if (count < 2 || tokens[1] == NULL) {   \
+            length = sprintf(response, "PARAM ERROR: EXIST需要Key\r\n");    \
+            break;  \
+        }   \
+        key = tokens[1];    \
+        ret = conOpeMet(&container, key);   \
+        if (ret == 0) { \
+            length = sprintf(response, "EXIST\r\n");    \
+        } else {    \
+            length = sprintf(response, "NO EXIST\r\n"); \
+        }   \
+        break;  \
+	}
+#if ENABLE_ARRAY
+    KVS_CONDUCT_EXIST(KVS_CMD_EXIST, global_array, kvs_array_exist);
+#endif
+#if ENABLE_RBTREE
+    KVS_CONDUCT_EXIST(KVS_CMD_REXIST, global_rbtree, kvs_rbtree_exist);
+#endif
+#if ENABLE_HASH
+    KVS_CONDUCT_EXIST(KVS_CMD_HEXIST, global_hash, kvs_hash_exist);
+#endif
+#if ENABLE_SKIPLIST
+    KVS_CONDUCT_EXIST(KVS_CMD_SEXIST, global_skiplist, kvs_skiplist_exist);
+#endif
+#undef KVS_CONDUCT_EXIST
+        // 处理未匹配的cmd（确保length赋值）
+        default:
+            length = sprintf(response, "UNSUPPORT CMD\r\n");
+            break;
+    }
+    // 确保response有值（兜底）
+    if (length == 0) {
+        length = sprintf(response, "UNKNOWN ERROR\r\n");
+    }
+    // printf("响应：%s", response); // 调试打印响应
+    return length; // 所有场景统一返回响应长度
+}
+
+// 从机业务执行函数
+int kvs_protocol_slave(char* msg, int length, char* response) {
+    if(!msg || !response || length <= 0) return -1;
+
+    printf("%s\n", msg);
+    // 拷贝一份数据
+    char msg_copy[1024] = {0};
+    strncpy(msg_copy, msg, length);
+
+    // 解析指令
+    char* tokens[KVS_MAX_TOKENS]; // 指针数组
+    int count = kvs_split_token(msg, tokens);
+    if (count == -1) {
+        return sprintf(response, "INVALID CMD\r\n");
+    }
+
+    return kvs_filter_protocol_slave(tokens, count, response);
+}
+
+// 从机程序
+void slave_program(char modther) {
+    kvs_cmd_init(modther);
+    // 初始化内存池
+    #if ENABLE_MEMPOOL
+        global_mempool = KVS_L2_ALLOC_GET(16, 2, 4);
+        // if(!global_mempool) {
+        //     printf("全局内存池为空\n");
+        // }else {
+        //     printf("全局内存池成功%p\n", global_mempool);
+        // }
+    #endif
+    // 初始服务端
+    uint16_t port = 2000;
+    // 初始化容器
+    if(kvs_container_create(&global_rbtree) != 0) {
+        printf("容器创建失败\n");
+        return;
+    }
+    // printf("容器创建成功\n");
+
+    // 启动服务器服务
+    #if (NETWORK_SELECT == NETWORK_REACTOR)
+        reactor_start(port, kvs_protocol_);
+    #elif (NETWORK_SELECT == NETWORK_URING)
+        uring_start(port, kvs_protocol_);
+    #elif (NETWORK_SELECT == NETWORK_NTYCO)
+        slave_ntyco_start(port, kvs_protocol_slave);
+    #endif
+    
+    
+    // 销毁容器
+    kv_full_persist_destroy();
+    #if ENABLE_MEMPOOL
+    kvs_l2_alloc_destroy(global_mempool);
+    #endif
+}
+
+#if 1
+
+int main(int argc, char *argv[]) {
+    if(argc != 2) {
+        printf("参数错误\n");
+        return -1;
+    }
+    // 将参数解析出来
+    char param = argv[1][0];
+    switch (param)
+    {
+    case 'O':
+    case 'o':
+    display_store(param);
+        break;
+    case 'F':
+    case 'f':
+        // 执行全量持久化
+        // printf("全量持久化测试\n");
+        display_persistence(param);
+        break;
+    case 'I':
+    case 'i':
+        display_persistence(param);
+        // 执行增量持久化
+        break;
+    case 'M':
+    case 'm':
+        // 内存池
+        break;
+    case 'H':
+    case 'h':
+        // 主机程序
+        host_program(param);
+        break;
+    case 'S':
+    case 's':
+        // 从机程序
+        slave_program(param);
+        break;
+    default:
+        printf("参数错误，无匹配项\n");
+        break;
+    }
+    return 0;
+}
+
+#endif

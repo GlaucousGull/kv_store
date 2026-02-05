@@ -12,16 +12,18 @@
 #include <stddef.h>
 #include <stdint.h>
 
+// 网络层定义宏
 #define NETWORK_REACTOR 	0
 #define NETWORK_URING		1
 #define NETWORK_NTYCO		2
 
+// 选择网路层组件
 #define NETWORK_SELECT		NETWORK_NTYCO
 
-
-
+// 最大 token数
 #define KVS_MAX_TOKENS		128
 
+// 容器组件选择
 #define KVS_CONTAINER       0x2
 
 #define ENABLE_ARRAY		KVS_CONTAINER & 0x1
@@ -29,9 +31,9 @@
 #define ENABLE_HASH			KVS_CONTAINER & 0x4
 #define ENABLE_SKIPLIST	    KVS_CONTAINER & 0x8
 
-
-extern int ntyco_sync_init(const char *slave_ip, uint16_t slave_port, int timeout, int reconn_interval);
-extern int ntyco_sync_send(const char *log, int len);
+// 从机/主机指令集数量
+#define KVS_CMD_MASTER_NUM  3    // 主机：SET/DEL/MOD
+#define KVS_CMD_SLAVE_NUM   5    // 从机：SET/DEL/MOD/GET/EXIST
 
 // 内存池控制宏
 #define ENABLE_MEMPOOL 1
@@ -60,6 +62,11 @@ typedef int (*msg_handler)(char *msg, int length, char *response);
 extern int reactor_start(unsigned short port, msg_handler handler);
 extern int uring_start(unsigned short port, msg_handler handler);
 extern int ntyco_start(unsigned short port, msg_handler handler);
+
+// 主机同步给从机的接口
+extern int sync_data_to_slaves(const char *data, int len);
+extern int slave_ntyco_start(unsigned short port, msg_handler handler);
+extern int host_ntyco_start(unsigned short port, msg_handler handler);
 
 
 #if ENABLE_ARRAY

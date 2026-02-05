@@ -185,7 +185,7 @@ void kvs_hash_destory(kvs_htable_t *inst) {
  */
 int kvs_hash_set(kvs_htable_t *inst, char *key, char *value) {
     if (inst == NULL || key == NULL || value == NULL || inst->buckets == NULL) {
-        return -1;
+        return -3;
     }
 
     // 1. 计算桶索引
@@ -213,7 +213,7 @@ int kvs_hash_set(kvs_htable_t *inst, char *key, char *value) {
         inst->buckets[idx] = new_node->next;
         ht_kvs_free_node(new_node);
         inst->node_count--;
-        return -1;
+        return -2;
     }
 
     return 0;

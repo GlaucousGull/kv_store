@@ -53,4 +53,5 @@ int kvs_container_foreach(kvs_container_t* inst, kvs_container_foreach_cb cb, vo
         }
         return 0;
     #endif
+    return -1;
 }
