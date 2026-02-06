@@ -216,10 +216,10 @@ int g_kvs_cmd_count = KVS_CMD_COUNT;  // 默认从机模式的指令数
 void kvs_cmd_init(char is_master) {
     if(is_master == 'H') {
         g_kvs_cmd_count = 3;  // 假设主机只支持3个写指令
-        printf("主机模式初始化完成，仅支持%d个写指令\n", g_kvs_cmd_count);
+        // printf("主机模式初始化完成，仅支持%d个写指令\n", g_kvs_cmd_count);
     }else {
         g_kvs_cmd_count = KVS_CMD_COUNT;
-        printf("从机模式初始化完成，支持全%d个个指令\n", g_kvs_cmd_count);
+        // printf("从机模式初始化完成，支持全%d个指令\n", g_kvs_cmd_count);
     }
 }
 
@@ -1780,9 +1780,8 @@ int kvs_filter_protocol_host(char** tokens, int count, char* response, int* is_s
         length = sprintf(response, "ERROR\r\n");
         return length;
     }
-
     // 默认初始化执行失败
-    is_success = KVS_EXEC_FAIL;
+    *is_success = KVS_EXEC_FAIL;
 
     // 匹配并获取指令值
     int cmd_value = -1;
@@ -1792,7 +1791,9 @@ int kvs_filter_protocol_host(char** tokens, int count, char* response, int* is_s
             break;
         }
     }
-
+    
+    // printf("cmd_value = %d, cmd_string = %s\n", cmd_value, command[cmd_value]);
+    
     if(cmd_value == -1) {
         length = sprintf(response, "UNKNOWN CMD\r\n");
         return length;
@@ -1922,7 +1923,9 @@ int kvs_filter_protocol_host(char** tokens, int count, char* response, int* is_s
 #undef KVS_CONDUCT_MOD
         // 处理未匹配的cmd（确保length赋值）
         default:
-            length = sprintf(response, "UNSUPPORT CMD\r\n");
+            // printf("c\n");
+
+            length = sprintf(response, "UNKNOWN CMD\r\n");
             break;
     }
     // 确保response有值（兜底）
@@ -1940,17 +1943,22 @@ int kvs_protocol_host(char* msg, int length, char* response) {
     char msg_copy[1024] = {0};
     strncpy(msg_copy, msg, length);
 
+    // printf("执行指令msg = %s\n", msg);
+
     // 解析指令
     char* tokens[KVS_MAX_TOKENS]; // 指针数组
     int count = kvs_split_token(msg, tokens);
     if (count == -1) {
         return sprintf(response, "INVALID CMD\r\n");
     }
-
     int* is_success = (int*)kvs_malloc(sizeof(int));
+    if(is_success == NULL) {
+        printf("内存分配失败\n");
+    }
     int result = kvs_filter_protocol_host(tokens, count, response, is_success);
     if(*is_success) {
         // 将数据同步到从机
+        // printf("数据同步\n");
         sync_data_to_slaves(msg_copy, length);
     }
     kvs_free(is_success);
@@ -1964,11 +1972,20 @@ void host_program(char modther) {
     // 初始化内存池
     #if ENABLE_MEMPOOL
         global_mempool = KVS_L2_ALLOC_GET(16, 2, 4);
-        // if(!global_mempool) {
-        //     printf("全局内存池为空\n");
-        // }else {
-        //     printf("全局内存池成功%p\n", global_mempool);
-        // }
+        if(!global_mempool) {
+            printf("全局内存池为空\n");
+        }else {
+            printf("全局内存池成功%p\n", global_mempool);
+            char* ptr[10] = {NULL};
+            for(int i = 0; i < 10; i++) {
+                ptr[i] = (char*)kvs_malloc(16);
+                printf("第 %d 次申请内存\n", i);
+            }
+            for(int i = 0; i < 10; i++) {
+                kvs_free(ptr[i]);
+                printf("第 %d 次释放内存\n", i);
+            }
+        }
     #endif
     // 初始服务端
     uint16_t port = 2000;
@@ -2245,7 +2262,7 @@ void slave_program(char modther) {
         // }
     #endif
     // 初始服务端
-    uint16_t port = 2000;
+    uint16_t port = 5000;
     // 初始化容器
     if(kvs_container_create(&global_rbtree) != 0) {
         printf("容器创建失败\n");

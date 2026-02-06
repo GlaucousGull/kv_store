@@ -36,7 +36,7 @@
 #define KVS_CMD_SLAVE_NUM   5    // 从机：SET/DEL/MOD/GET/EXIST
 
 // 内存池控制宏
-#define ENABLE_MEMPOOL 1
+#define ENABLE_MEMPOOL 0
 
 
 #if ENABLE_MEMPOOL

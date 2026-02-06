@@ -111,14 +111,12 @@ void nty_coroutine_yield(nty_schedule_t *schedule) {
 
 void nty_coroutine_resume(nty_schedule_t *schedule, uint64_t cid) {
 
-	nty_coroutine_t *curr = schedule->ready;
-	nty_coroutine_t *prev = NULL;
+	nty_coroutine_t *curr = schedule->ready;	
 
 	while (curr) {
 		if (curr->cid == cid) {
 			break;
 		}
-		prev = curr;
 		curr = curr->next;
 	}
 

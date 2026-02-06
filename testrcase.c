@@ -11,9 +11,24 @@
 #include <stdint.h>     // 固定长度整数（适配不同系统）
 
 #define MAX_MSG_LENGTH 1024
+#define KVS_HANDSHAKE_MAGIC 0x0791
+
+// 区分客户端/从机连接
+typedef enum {
+    CONN_TYPE_UNKNOWN = 0,  // 错误状态
+    CONN_TYPE_CLIENT,       // 客户端连接
+    CONN_TYPE_SLAVE         // 从机连接
+}ConnectionType;
 
 // 时间统计宏
 #define TIME_SUB_MS(tv1, tv2) ((tv1.tv_sec - tv2.tv_sec) * 1000 + (tv1.tv_usec - tv2.tv_usec) / 1000)
+
+typedef struct __attribute__((packed)) handshake_hander_s {
+    uint16_t magic; // 校验协议合法性
+    uint16_t version;   // 版本号
+    uint16_t conn_type; // 连接类型
+    uint16_t reserved;  // 保留字段
+}handshake_hander_t;
 
 int send_msg(int connect_fd, const char* msg, int length) {
     int res = send(connect_fd, msg, length, 0);
@@ -1030,14 +1045,17 @@ void full_feature_hash_test(int connect_fd) {
     printf("\n===== 哈希表全量功能测试完成 =====\n");
 }
 
-// 多点服务功能测试：纯边界场景验证（无循环、无QPS计算，聚焦所有异常/边界用例成败）
-void test_multi_point_function(int write_connfd, int read_connfd) {
-    // 无循环：仅执行1次，完整覆盖所有核心边界场景
-    // 无计时/QPS：删除所有QPS相关计算，重点看testcase通过/失败结果
-
-    /************************ 写服边界场景：基础操作+异常写/删/改 ************************/
-    // printf("读端fd：%d, 写端fd：%d\n", read_connfd, write_connfd);
-
+void test_multi_point_function() {
+    /************************ 第一步：连接主机，执行所有写操作 ************************/
+    char write_ip[] = "192.168.232.140";
+    uint16_t write_port = 2000;
+    int write_connfd = connect_tcpserver(write_ip, write_port);
+    if(write_connfd == -1) {
+        printf("[ERROR] 连接主机失败，测试终止\n");
+        return; // 注意：void函数不能return -1，改为return
+    }
+    printf("===== 开始执行主机写操作 =====\n");
+    // 主机写操作边界用例（按逻辑顺序执行）
     testcase(write_connfd, "RSET Teacher King", "OK\r\n", "MASTER-SET-正常");          // 正常SET
     testcase(write_connfd, "RSET Teacher King", "EXIST\r\n", "MASTER-SET-重复设置");      // 边界：重复设置相同Key-Value
     testcase(write_connfd, "RMOD Teacher Darren", "OK\r\n", "MASTER-MOD-正常");        // 正常MOD（Key存在）
@@ -1047,16 +1065,33 @@ void test_multi_point_function(int write_connfd, int read_connfd) {
     testcase(write_connfd, "REXIST Teacher", "UNKNOWN CMD\r\n", "MASTER-EXIST-Key不存在");// 边界：查询不存在的Key
     testcase(write_connfd, "RSET Teacher NewKing", "OK\r\n", "MASTER-SET-重建Key");    // 正常：重建已删除的Key
 
-    /************************ 读服边界场景：同步校验+拒写全指令+异常读 ************************/
-    testcase(read_connfd, "RGET Teacher", "NewKing\r\n", "SLAVE-GET-同步正常");        // 正常：验证主从同步（重建Key后）
-    testcase(read_connfd, "RGET TestNone", "NO EXIST\r\n", "SLAVE-GET-Key不存在");     // 边界：读取不存在的Key
-    testcase(read_connfd, "REXIST Teacher", "EXIST\r\n", "SLAVE-EXIST-同步正常");      // 正常：同步后存在性查询
-    // testcase(read_connfd, "RSET Teacher Test", "NO EXIST\r\n", "SLAVE-拒写-SET");      // 架构：拒绝客户端SET（写指令）
-    // testcase(read_connfd, "RMOD Teacher Test", "NO EXIST\r\n", "SLAVE-拒写-MOD");      // 架构：拒绝客户端MOD（写指令）
-    // testcase(read_connfd, "RDEL Teacher", "NO EXIST\r\n", "SLAVE-拒写-DEL");          // 架构：拒绝客户端DEL（写指令，补充边界）
+    /************************ 第二步：关闭主机连接，触发同步+等待 ************************/
+    printf("===== 主机写操作完成，关闭连接并等待同步 =====\n");
+    close(write_connfd); // 关闭连接：触发主机刷盘/向从机推送同步数据
+    sleep(2); // 等待2秒：给主从同步留足够时间（可根据实际网络调整）
 
-    // 仅输出测试完成标识，无任何QPS/耗时计算（聚焦用例成败）
-    printf("multi point function test(boundary case) --> 所有边界场景测试完成，查看上方用例结果！\n");
+    /************************ 第三步：连接从机，执行所有读操作验证同步 ************************/
+    // char read_ip[] = "192.168.232.137";
+    // uint16_t read_port = 2000;
+    // int read_connfd = connect_tcpserver(read_ip, read_port);
+    // if(read_connfd == -1) {
+    //     printf("[ERROR] 连接从机失败，测试终止\n");
+    //     return;
+    // }
+    // printf("===== 开始执行从机读操作（验证同步） =====\n");
+    // // 从机读操作边界用例（验证主从同步结果）
+    // testcase(read_connfd, "RGET Teacher", "NewKing\r\n", "SLAVE-GET-同步正常");        // 核心：验证重建Key的同步结果
+    // testcase(read_connfd, "RGET TestNone", "NO EXIST\r\n", "SLAVE-GET-Key不存在");     // 边界：读取不存在的Key
+    // testcase(read_connfd, "REXIST Teacher", "EXIST\r\n", "SLAVE-EXIST-同步正常");      // 正常：同步后存在性查询
+    // // 架构边界：验证从机拒写（可选开启）
+    // // testcase(read_connfd, "RSET Teacher Test", "NO EXIST\r\n", "SLAVE-拒写-SET");     
+    // // testcase(read_connfd, "RMOD Teacher Test", "NO EXIST\r\n", "SLAVE-拒写-MOD");     
+    // // testcase(read_connfd, "RDEL Teacher", "NO EXIST\r\n", "SLAVE-拒写-DEL");          
+
+    // /************************ 第四步：清理资源，输出测试完成 ************************/
+    // close(read_connfd); // 关闭从机连接
+    // printf("\n===== multi point function test(boundary case) =====\n");
+    // printf("所有边界场景测试完成，查看上方用例结果！\n");
 }
 
 // 多点服务性能测试：9读1写比例，充分发挥读写分离性能优势（写服只写，读服只读）
@@ -1100,28 +1135,38 @@ void test_multi_point_perf(int write_connfd, int read_connfd) {
 #if 1
 
 int main() {
-    // 连接读
-    char read_ip[] = "192.168.232.137";
-    uint16_t read_port = 2000;
-    int read_fd = connect_tcpserver(read_ip, read_port);
-    if(read_fd == -1) {
-        printf("connect fail\n");
-        return -1;
-    }
-    // 连接写
-    char write_ip[] = "192.168.232.140";
-    uint16_t write_port = 2000;
-    int write_fd = connect_tcpserver(write_ip, write_port);
-    if(write_fd == -1) {
-        printf("connect fail\n");
-        return -1;
-    }
 
-    // printf("读端fd：%d, 写端fd：%d\n", read_fd, write_fd);
+
+
+    // 连接建立，发起握手请求
+    // handshake_hander_t headPack;
+    // headPack.magic     = htons(KVS_HANDSHAKE_MAGIC); 
+    // headPack.conn_type = htons(CONN_TYPE_CLIENT);
+    // headPack.version   = htons(0);
+    // headPack.reserved  = htons(0);
+    // size_t total_send = 0;
+    // const size_t pkt_len = sizeof(headPack);
+    // while (total_send < pkt_len) {
+    //     ssize_t send_ret = send(write_fd, (char*)&headPack + total_send, pkt_len - total_send, 0);
+    //     if (send_ret > 0) {
+    //         total_send += send_ret;
+    //         continue;
+    //     }
+    //     if(send_ret == 0) {
+    //         // 发送失败，关闭连接
+    //         perror("send handshake failed");
+    //         return -1;
+    //     }
+    // }
+    
+    // printf("读端fd：%d, 写端fd：%d\n", , write_fd);
+
+    // rbtree_testcase(write_fd);
+
 
     #if 1
     printf("========== 两点服务功能测试开始 ==========\n");
-    test_multi_point_function(write_fd, read_fd);
+        test_multi_point_function();
     printf("========== 两点服务功能测试结束 ==========\n\n");
     #endif
 

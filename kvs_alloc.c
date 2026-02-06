@@ -61,17 +61,44 @@ kvs_mempool_level_t* kvs_memory_pool_init(size_t num_blk, size_t size_blk, size_
 
 // 内存池单个块分配接口
 void* kvs_mempool_alloc(kvs_mempool_level_t* level) {
-    if (level == NULL || level->pool_free_blk == 0) {
-        return NULL; // 内存池无效或无空闲块
+    if (level == NULL) {
+        printf("【错误】内存池级别指针为NULL\n");
+        return NULL;
+    }
+    if (level->pool_free_blk == 0 || level->free_list == NULL) {
+        printf("【错误】无空闲块（free_blk=%zu, free_list=%p）\n", 
+               level->pool_free_blk, level->free_list);
+        return NULL; // 内存池无空闲块，直接返回
     }
 
+    // printf("获取内存块\n");
     // 定长池分配：取空闲链表头
     void* alloc_blk = level->free_list;
-    level->free_list = *(void**)alloc_blk; // 空闲链表头后移
+    // ========== 2. 防御性检查：alloc_blk 非空 ==========
+    if (alloc_blk == NULL) {
+        printf("【错误】空闲链表头为NULL，但pool_free_blk=%zu\n", level->pool_free_blk);
+        return NULL;
+    }
 
-    // 更新块数统计
-    level->pool_free_blk--;
+    // printf("ptr: alloc_blk=%p, 解引用前\n", (void**)alloc_blk);
+    // 安全解引用：先检查alloc_blk是否有效（避免NULL解引用）
+    void* next_free = *(void**)alloc_blk; // 空闲链表头后移
+    // printf("ptr: 解引用后，next_free=%p\n", next_free);
+    
+    level->free_list = next_free;
+    // printf("获取内存块完成\n");
+    
+    // printf("更新一级内存池\n");
+    // 更新块数统计（确保计数不会出现负数）
+    if (level->pool_free_blk > 0) {
+        level->pool_free_blk--;
+    } else {
+        printf("【异常】pool_free_blk已为0，无法递减\n");
+    }
     level->pool_used_blk++;
+    // printf("【分配后】free_blk=%zu, used_blk=%zu\n", 
+            // level->pool_free_blk, level->pool_used_blk);
+    // printf("更新一级内存池完成\n");
 
     return alloc_blk;
 }
@@ -208,17 +235,23 @@ void kvs_l2_alloc_destroy(kvs_l2_alloc_cb_t* l2_cb) {
 void *kvs_l2_alloc_malloc(kvs_l2_alloc_cb_t* inst, size_t size) {
     // 参数校验
     if(inst && size == 0) {
+        printf("inst = %p, size = %d\n", inst, size);
+        printf("内存池句柄未初始化或内存分配未定义行为\n");
         return NULL;
     }
+    printf("a\n");
     // 匹配最优子池
+    printf("句柄为 %p\n", inst);
     kvs_mempool_level_t* cur_level = inst->mempool_list;
+    printf("t\n");
     while(cur_level) {
         if(cur_level->blk_size >= size) {
+            printf("分配大小%d\n", cur_level->blk_size);
             return kvs_mempool_alloc(cur_level);
         }
         cur_level = cur_level->next_level;
     }
-
+    printf("b\n");
     return NULL;
 }
 
@@ -244,8 +277,9 @@ void kvs_l2_alloc_free(kvs_l2_alloc_cb_t* inst,void* ptr) {
     }
 }
 void *kvs_malloc(size_t size) {
-    // printf("分配内存\n");
+    printf("分配内存\n");
     void* ret = kvs_l2_alloc_malloc(global_mempool, size);
+    printf("分配完成\n");
     if(ret) {
         return ret;
     }else {
