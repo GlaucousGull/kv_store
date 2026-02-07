@@ -19,6 +19,7 @@
 
 typedef void (*nty_coroutine_func)(void *);
 
+
 struct nty_coroutine;
 
 typedef struct nty_coroutine {

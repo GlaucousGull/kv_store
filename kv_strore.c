@@ -1943,7 +1943,7 @@ int kvs_protocol_host(char* msg, int length, char* response) {
     char msg_copy[1024] = {0};
     strncpy(msg_copy, msg, length);
 
-    // printf("执行指令msg = %s\n", msg);
+    printf("执行指令msg = %s\n", msg);
 
     // 解析指令
     char* tokens[KVS_MAX_TOKENS]; // 指针数组
@@ -1959,7 +1959,7 @@ int kvs_protocol_host(char* msg, int length, char* response) {
     if(*is_success) {
         // 将数据同步到从机
         // printf("数据同步\n");
-        sync_data_to_slaves(msg_copy, length);
+        sync_data_to_slave(msg_copy, length);
     }
     kvs_free(is_success);
     return result;

@@ -1,5 +1,8 @@
 #include "nty_coroutine.h"
 
+uint64_t fiber_num = 1;
+
+
 static nty_coroutine_t *__nty_coroutine_alloc(nty_schedule_t *schedule) {
 
 	nty_coroutine_t *co = (nty_coroutine_t*)malloc(sizeof(nty_coroutine_t));
@@ -63,6 +66,8 @@ nty_schedule_t *nty_schedule_create(void) {
 
 	memset(schedule, 0, sizeof(nty_schedule_t));
 
+	fiber_num = 1;
+
 	schedule->quit = 0;
 	schedule->coroutine_num = 0;
 	schedule->max_cid = 0;
@@ -90,13 +95,17 @@ int nty_coroutine_create(nty_schedule_t *schedule, nty_coroutine_func func, void
 
 	co->func = func;
 	co->arg = arg;
+	co->cid = fiber_num++;
+	printf("创建协程，协程号为 %ld\n", co->cid);
+	schedule->coroutine_num++;
+	schedule->max_cid = co->cid;
 
 	makecontext(&co->ctx, (void (*)(void))__nty_coroutine_wrapper, 1, schedule);
 
 	co->next = schedule->ready;
 	schedule->ready = co;
 
-	return 0;
+	return co->cid;
 }
 
 void nty_coroutine_yield(nty_schedule_t *schedule) {

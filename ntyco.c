@@ -34,8 +34,17 @@ static inline void kvs_free(void *ptr) {
 #define HANDSHAKE_TIMEOUT_SEC 3    // 握手超时时间
 #define RECV_BUFFER_SIZE 1024      // 业务消息接收缓冲区
 
+// 全局变量：从机连接的fd（协程只读，线程只写，一主一从无并发，无需加锁）
+static int g_slave_conn_fd = -1;
+// 从机连接状态标记（1=已连接，0=未连接）
+static int g_slave_connected = 0;
+// 主机监听从机连接的端口（可自定义，比如和业务端口区分）
+#define SLAVE_LISTEN_PORT 2001
+
 // 全局调度器
 static nty_schedule_t *nty_schedule = NULL;
+// 主机协程调度器
+static nty_schedule_t *host_nty_schedule = NULL;
 // 定义消息处理器类型
 typedef int (*msg_handler)(char *msg, int length, char *response);
 static msg_handler kvs_handler = NULL;
@@ -62,6 +71,24 @@ void slave_register(int fd) {
  */
 void slave_unregister(int fd) {
     g_slave_fd = -1;
+}
+
+/**
+ * @brief 同步数据到从机
+ * @param data 数据缓冲区
+ * @param len 数据长度
+ * @return 0成功，-1失败
+ */
+int sync_data_to_slaves(const char *data, int len) {
+    if (g_slave_fd < 0) {
+        return -1; // 无从机连接
+    }
+    ssize_t sent = send(g_slave_fd, data, len, 0);
+    if (sent != len) {
+        perror("sync to slave failed");
+        return -1;
+    }
+    return 0;
 }
 
 // 封装客户端fd
@@ -142,94 +169,36 @@ void conn_close(int fd) {
     ctx->handshaking_deadline = 0;
 }
 
-// 从机服务端 IP + 端口，根据你的实际环境修改
-#define SLAVE_SERVER_IP    "192.168.232.137"
-#define SLAVE_SERVER_PORT  2000
-// 连接超时/重试适配协作式协程
-#define SYNC_SEND_TIMEOUT  3
-#define SYNC_TIMEOUT_SEC   5
 /**
- * @brief 业务层调用：同步数据到所有从机（短连接版本）
- * @param data 待同步的指令数据
+ * @brief 协程业务调用：同步数据到从机（只读全局fd，无锁）
+ * @param data 待同步数据
  * @param len 数据长度
- * @return 0成功，-1失败
+ * @return 0=成功，-1=失败
  */
-int sync_data_to_slaves(const char *data, int len) {
-    // 入参合法性校验（保留原有逻辑）
-    if (!data || len <= 0) {
+int sync_data_to_slave(const char* data, int len) {
+    // 快速失败：从机未连接
+    if (!g_slave_connected || g_slave_conn_fd < 0 || !data || len <= 0) {
+        printf("同步失败：从机未连接（fd=%d）\n", g_slave_conn_fd);
         return -1;
     }
 
-    // 1. 创建TCP套接字
-    int sock_fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (sock_fd < 0) {
-        perror("sync socket create failed");
+    // 协程只读全局fd，直接发送（一主一从无并发，无需加锁）
+    ssize_t sent_len = send(g_slave_conn_fd, data, len, 0);
+    printf("数据同步 %s\n", data);
+    if (sent_len != len) {
+        printf("同步失败：发送数据不完整（fd=%d，发送%zd/%d）\n", g_slave_conn_fd, sent_len, len);
+        g_slave_connected = 0; // 标记连接异常，线程会重监听
         return -1;
     }
 
-    // 2. 设置为非阻塞模式，适配协程调度
-    int flags = fcntl(sock_fd, F_GETFL, 0);
-    if (fcntl(sock_fd, F_SETFL, flags | O_NONBLOCK) < 0) {
-        perror("sync socket set nonblock failed");
-        close(sock_fd);
+    // 可选：接收从机响应
+    char recv_buff[128] = {0};
+    ssize_t recv_len = recv(g_slave_conn_fd, recv_buff, sizeof(recv_buff)-1, 0);
+    if (recv_len <= 0 || strcmp(recv_buff, "OK\r\n") != 0) {
+        printf("同步失败：从机响应异常（%s）\n", recv_buff);
         return -1;
     }
 
-    // 3. 配置从机地址结构
-    struct sockaddr_in slave_addr;
-    memset(&slave_addr, 0, sizeof(slave_addr));
-    slave_addr.sin_family = AF_INET;
-    slave_addr.sin_port = htons(SLAVE_SERVER_PORT);
-    if (inet_pton(AF_INET, SLAVE_SERVER_IP, &slave_addr.sin_addr) <= 0) {
-        perror("slave ip convert failed");
-        close(sock_fd);
-        return -1;
-    }
-
-    // 4. 非阻塞connect发起连接
-    int ret = connect(sock_fd, (struct sockaddr *)&slave_addr, sizeof(slave_addr));
-    // 连接正在处理中（非阻塞模式标准行为），协程让出CPU等待
-    if (ret < 0 && errno == EINPROGRESS) {
-        nty_coroutine_yield(nty_schedule);
-    } else if (ret < 0) {
-        // 连接直接失败
-        perror("sync connect to slave failed");
-        close(sock_fd);
-        return -1;
-    }
-
-    // printf("同步数据给从机 %s:%d, data = %.*s\n", 
-        //    SLAVE_SERVER_IP, SLAVE_SERVER_PORT, len, data);
-
-    // 5. 非阻塞发送数据，处理半包/缓冲区满场景
-    size_t sent_len = 0;
-    while (sent_len < (size_t)len) {
-        ssize_t send_ret = send(sock_fd, 
-                                data + sent_len, 
-                                len - sent_len, 
-                                MSG_DONTWAIT);
-        if (send_ret > 0) {
-            // 成功发送部分数据，累计长度
-            sent_len += send_ret;
-            continue;
-        }
-        // 发送缓冲区满，让出协程，后续重试
-        if (send_ret < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            // printf("fd=%d: 发送缓冲区满，协程让出重试\n", sock_fd);
-            nty_coroutine_yield(nty_schedule);
-            continue;
-        }
-        // 发送异常，退出并关闭连接
-        perror("sync data send failed");
-        close(sock_fd);
-        return -1;
-    }
-
-    // 6. 数据发送完成，短连接核心：立即关闭连接
-    // printf("fd=%d: 数据同步完成，关闭短连接\n", sock_fd);
-    close(sock_fd);
-
-    // 保留原有返回值规则：全部发送成功返回0
     return 0;
 }
 
@@ -359,7 +328,6 @@ void client_routine(int fd) {
         // 每次循环必让出
         nty_coroutine_yield(nty_schedule);
     }
-    conn_close(fd);
 }
 
 
@@ -445,7 +413,7 @@ void host_server_reader(void* arg) {
         // 非阻塞recv，无数据时返回EAGAIN
         ret = recv(fd, buf, 1024, 0); // 设为非阻塞recv
         if (ret > 0) {
-            // printf("recv: fd = %d, %.*s\n", fd, ret, buf); // 按实际长度打印
+            printf("recv: fd = %d, %.*s\n", fd, ret, buf); // 按实际长度打印
             char response[1024] = {0};
             int slength = kvs_handler(buf, ret, response); // 执行业务逻辑
 
@@ -528,7 +496,7 @@ void host_server(void* arg) {
         
         // printf("创建子协程\n");
         int ret = nty_coroutine_create(nty_schedule, host_server_reader, arg_ptr);
-        if (ret != 0) {
+        if (ret < 0) {
             printf("子协程创建失败\n");
             free(arg_ptr);
             conn_close(cli_fd);
@@ -539,11 +507,118 @@ void host_server(void* arg) {
     }
 }
 
+// 主机监听从机线程
+static void* slave_listen_thread(void* arg) {
+    unsigned short listen_port = *(unsigned short*)arg;
+    free(arg); // 释放传参的内存
+
+    // 1. 创建监听socket（阻塞模式）
+    int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (listen_fd < 0) {
+        perror("从机监听线程：创建监听fd失败");
+        pthread_exit(NULL);
+    }
+
+    // 2. 设置端口复用（避免重启时端口占用）
+    int reuse = 1;
+    setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+
+    // 3. 绑定监听地址和端口
+    struct sockaddr_in host_addr;
+    memset(&host_addr, 0, sizeof(host_addr));
+    host_addr.sin_family = AF_INET;
+    host_addr.sin_addr.s_addr = htonl(INADDR_ANY); // 监听所有网卡
+    host_addr.sin_port = htons(listen_port);
+    if (bind(listen_fd, (struct sockaddr*)&host_addr, sizeof(host_addr)) < 0) {
+        perror("从机监听线程：绑定端口失败");
+        close(listen_fd);
+        pthread_exit(NULL);
+    }
+
+    // 4. 开始监听（只接受1个从机连接，一主一从）
+    if (listen(listen_fd, 1) < 0) {
+        perror("从机监听线程：监听失败");
+        close(listen_fd);
+        pthread_exit(NULL);
+    }
+    printf("从机监听线程启动：监听端口%d，等待从机主动连接...\n", listen_port);
+
+    // 5. 阻塞等待从机连接（一主一从，只接受一个连接）
+    struct sockaddr_in slave_addr;
+    socklen_t slave_addr_len = sizeof(slave_addr);
+    int slave_fd = accept(listen_fd, (struct sockaddr*)&slave_addr, &slave_addr_len);
+    if (slave_fd < 0) {
+        perror("从机监听线程：accept失败");
+        close(listen_fd);
+        pthread_exit(NULL);
+    }
+    close(listen_fd); // 监听完成，关闭监听fd
+
+    // 6. 配置TCP内核心跳（保活，无需用户态处理）
+    int keepalive = 1;
+    int keepidle = 120;    // 30秒空闲后开始探测
+    int keepinterval = 10; // 探测间隔5秒
+    int keepcount = 5;    // 3次探测无响应则断连
+    setsockopt(slave_fd, SOL_SOCKET, SO_KEEPALIVE, &keepalive, sizeof(keepalive));
+    setsockopt(slave_fd, IPPROTO_TCP, TCP_KEEPIDLE, &keepidle, sizeof(keepidle));
+    setsockopt(slave_fd, IPPROTO_TCP, TCP_KEEPINTVL, &keepinterval, sizeof(keepinterval));
+    setsockopt(slave_fd, IPPROTO_TCP, TCP_KEEPCNT, &keepcount, sizeof(keepcount));
+
+    // 7. 初始化全局fd（协程只读，此处只写一次，无并发）
+    g_slave_conn_fd = slave_fd;
+    g_slave_connected = 1;
+    printf("从机监听线程：从机<%s:%d>主动连接成功，全局fd=%d\n",
+           inet_ntoa(slave_addr.sin_addr), ntohs(slave_addr.sin_port), slave_fd);
+
+    // 8. 线程不退出：持续监控连接状态（断连后自动重监听）
+    fd_set rfd;
+    char buff[1];
+    int is_disconnect = 0;
+    while (!is_disconnect) {
+        FD_ZERO(&rfd);
+        FD_SET(slave_fd, &rfd);
+        struct timeval tv = {10, 0};
+
+        int ret = select(slave_fd + 1, &rfd, NULL, NULL, &tv);
+        if (ret < 0) {
+            perror("主机select失败");
+            is_disconnect = 1;
+            break;
+        } else if (ret == 0) {
+            continue; // 超时，连接正常
+        }
+
+        // ret = read(slave_fd, buff, sizeof(buff));
+        if (ret == 0) {
+            printf("从机主动关闭连接，fd=%d\n", slave_fd);
+            is_disconnect = 1;
+        } else if (ret < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+            perror("主机read从机fd错误");
+            is_disconnect = 1;
+        }
+    }
+
+
+    pthread_exit(NULL);
+}
+
 // 启动协程主机服务器
 int host_ntyco_start(unsigned short port, msg_handler handler) {
     kvs_handler = handler;
-    slave_manager_init();
-    conn_pool_init();
+
+    // 分配监听端口参数（线程传参需堆内存，避免栈销毁）
+    unsigned short *listen_port = malloc(sizeof(unsigned short));
+    *listen_port = SLAVE_LISTEN_PORT; // 从机连接的专用端口（和业务端口区分）
+
+    pthread_t listen_tid;
+    int ret = pthread_create(&listen_tid, NULL, slave_listen_thread, listen_port);
+    if (ret != 0) {
+        printf("创建从机监听线程失败！\n");
+        free(listen_port);
+        return -1;
+    }
+    pthread_detach(listen_tid); // 分离线程，无需主线程等待
+
     // 创建调度器
     nty_schedule = nty_schedule_create();
     if (nty_schedule == NULL) {
@@ -552,8 +627,8 @@ int host_ntyco_start(unsigned short port, msg_handler handler) {
     }
 
     // 创建服务器协程
-    int ret = nty_coroutine_create(nty_schedule, host_server, &port);
-    if (ret != 0) {
+    int coro_ret = nty_coroutine_create(nty_schedule, host_server, &port);
+    if (coro_ret < 0) {
         printf("创建服务器协程失败！\n");
         nty_schedule_destroy(nty_schedule);
         return -1;
@@ -567,17 +642,26 @@ int host_ntyco_start(unsigned short port, msg_handler handler) {
     return 0;
 }
 
+
+
+
+
+
+
+
+
+
+
+
 // ================= 从机模块 =================
 
-#if 0
-// 全局主机fd标记
-int g_host_fd;
-#endif
+static int g_host_conn_fd = -1;        // 从机连接主机的fd
+static int g_host_connected = 0;       // 主机连接状态
+static pthread_mutex_t g_host_mutex = PTHREAD_MUTEX_INITIALIZER; // 保护fd赋值
 
-// 主机ip
-char host_ip[] = "192.168.232.140";
-// 主机端口
-unsigned short host_port = 2000;
+char host_ip[] = "192.168.232.140";    // 主机IP
+unsigned short host_port = 2001;       // 主机独立监听端口（从机连接的端口）
+unsigned short slave_listen_port = 2000; // 从机自身监听客户端的端口（可自定义）
 
 #if 0
 // 连接主机
@@ -695,6 +779,13 @@ int slave_connect_to_host(void) {
 }
 #endif
 
+static void* coro_schedule_thread(void* arg) {
+    nty_schedule_t *schedule = (nty_schedule_t*)arg;
+    // 启动调度器（阻塞运行）
+    nty_schedule_run(schedule);
+    return NULL;
+}
+
 // 协程函数：处理客户端读写
 void slave_server_reader(void *arg) {
     reader_arg_t *arg_ptr = (reader_arg_t*)arg;
@@ -702,15 +793,18 @@ void slave_server_reader(void *arg) {
     free(arg_ptr);
     int ret = 0;
 
+    printf("处理客户端\n");
+
     while (1) {
         char buf[1024] = {0};
         // 非阻塞recv，无数据时返回EAGAIN
         ret = recv(fd, buf, 1024, MSG_DONTWAIT); // 设为非阻塞recv
         if (ret > 0) {
-            // printf("recv: fd = %d, %.*s\n", fd, ret, buf); // 按实际长度打印
+            printf("recv: fd = %d, %.*s\n", fd, ret, buf); // 按实际长度打印
             char response[1024] = {0};
             int slength = kvs_handler(buf, ret, response); // 执行业务逻辑
-
+            printf("send: fd = %d, %.*s\n", fd, slength, response);
+            send(fd, response, slength, MSG_DONTWAIT);
         } else if (ret == 0) {
             // 客户端关闭连接
             close(fd);
@@ -718,20 +812,30 @@ void slave_server_reader(void *arg) {
         } else {
             // 无数据时yield，让出CPU给其他协程
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                nty_coroutine_yield(nty_schedule);
+                // 这里根据调度器归属选择yield的目标
+                nty_schedule_t *cur_schedule = (fd == g_host_conn_fd) ? host_nty_schedule : nty_schedule;
+                if (cur_schedule) nty_coroutine_yield(cur_schedule);
                 continue;
             }
             // 其他错误，关闭fd
             close(fd);
             break;
         }
-        nty_coroutine_yield(nty_schedule);
+        // 同样区分调度器
+        nty_schedule_t *cur_schedule = (fd == g_host_conn_fd) ? host_nty_schedule : nty_schedule;
+        if (cur_schedule) nty_coroutine_yield(cur_schedule);
     }
 }
 
 // 从机服务器主协程
 void slave_server(void* arg) {
     unsigned short port = *(unsigned short*)arg;
+
+    // 加判空（避免调度器未初始化）
+    if (nty_schedule == NULL) {
+        printf("主协程：调度器未初始化\n");
+        return;
+    }
 
     // 创建非阻塞监听fd
     int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
@@ -761,12 +865,14 @@ void slave_server(void* arg) {
             // 无连接时yield，让出CPU给子协程
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
                 nty_coroutine_yield(nty_schedule);
+                // sleep(1); // 已注释，保留你的修改
                 continue;
             }
             perror("accept fail");
             continue;
         }
 
+        printf("客户端连接fd = %d\n", cli_fd);
         // 客户端fd也设为非阻塞
         int flags = fcntl(cli_fd, F_GETFL, 0);
         fcntl(cli_fd, F_SETFL, flags | O_NONBLOCK);
@@ -775,41 +881,271 @@ void slave_server(void* arg) {
         reader_arg_t *arg_ptr = (reader_arg_t*)malloc(sizeof(reader_arg_t));
         arg_ptr->cli_fd = cli_fd;
 
+        printf("创建客户端读写协程\n");
         int ret = nty_coroutine_create(nty_schedule, slave_server_reader, arg_ptr);
-        if (ret != 0) {
+        if (ret < 0) {
             free(arg_ptr);
             close(cli_fd);
             continue;
         }
+        nty_coroutine_yield(nty_schedule);
     }
 }
 
+
+// 从机连接主机
+static void* slave_connect_host_thread(void* arg) {
+    (void)arg; // 无参数
+    struct sockaddr_in host_addr;
+    memset(&host_addr, 0, sizeof(host_addr));
+    host_addr.sin_family = AF_INET;
+    host_addr.sin_port = htons(host_port);
+    inet_pton(AF_INET, host_ip, &host_addr.sin_addr);
+
+    // 初始化主机独立调度器
+    host_nty_schedule = nty_schedule_create();
+    if (host_nty_schedule == NULL) {
+        printf("主机协程调度器创建失败！\n");
+        return NULL;
+    }
+    // ========== 新增：启动主机调度器线程 ==========
+    pthread_t host_coro_thread;
+    int ret = pthread_create(&host_coro_thread, NULL, coro_schedule_thread, host_nty_schedule);
+    if (ret != 0) {
+        printf("主机调度器线程创建失败！错误码=%d\n", ret);
+        nty_schedule_destroy(host_nty_schedule);
+        host_nty_schedule = NULL;
+        return NULL;
+    }
+    pthread_detach(host_coro_thread); // 分离线程，避免内存泄漏
+    printf("主机调度器线程启动成功\n");
+
+    // 记录唯一监听协程id
+    uint64_t host_fiber_id = 0;
+
+    while (1) {
+        // 跳过已连接状态
+        pthread_mutex_lock(&g_host_mutex);
+        if (g_host_connected && g_host_conn_fd >= 0) {
+            pthread_mutex_unlock(&g_host_mutex);
+            // 连接没有问题，切换到监听协程中工作
+            printf("调度到协程号为 %ld\n", host_fiber_id);
+            nty_coroutine_resume(host_nty_schedule, host_fiber_id);
+            continue;
+        }
+        pthread_mutex_unlock(&g_host_mutex);
+
+        // 1. 创建连接fd（阻塞模式，确保连接成功）
+        int host_fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (host_fd < 0) {
+            perror("创建主机连接fd失败");
+            sleep(3); // 失败后3秒重试
+            continue;
+        }
+
+        // 2. 主动连接主机
+        printf("从机尝试连接主机 %s:%d...\n", host_ip, host_port);
+        int ret = connect(host_fd, (struct sockaddr*)&host_addr, sizeof(host_addr));
+        if (ret < 0) {
+            perror("连接主机失败");
+            close(host_fd);
+            sleep(3); // 连接失败，3秒重试
+            continue;
+        }
+
+        // 3. 连接成功：设为非阻塞（和客户端fd一致）
+        int flags = fcntl(host_fd, F_GETFL, 0);
+        fcntl(host_fd, F_SETFL, flags | O_NONBLOCK);
+
+        // 4. 配置TCP心跳（保活，防止断连）
+        int keepalive = 1;
+        int keepidle = 120;    // 30秒空闲后开始探测
+        int keepinterval = 10; // 探测间隔5秒
+        int keepcount = 5;    // 3次探测无响应则断连
+        setsockopt(host_fd, SOL_SOCKET, SO_KEEPALIVE, &keepalive, sizeof(keepalive));
+        setsockopt(host_fd, IPPROTO_TCP, TCP_KEEPIDLE, &keepidle, sizeof(keepidle));
+        setsockopt(host_fd, IPPROTO_TCP, TCP_KEEPINTVL, &keepinterval, sizeof(keepinterval));
+        setsockopt(host_fd, IPPROTO_TCP, TCP_KEEPCNT, &keepcount, sizeof(keepcount));
+
+        // 5. 更新全局fd，标记连接成功
+        pthread_mutex_lock(&g_host_mutex);
+        if (g_host_conn_fd >= 0) close(g_host_conn_fd);
+        g_host_conn_fd = host_fd;
+        g_host_connected = 1;
+        pthread_mutex_unlock(&g_host_mutex);
+
+        // 6. 创建主机协程：用主机独立调度器（核心！不再用客户端的调度器）
+        reader_arg_t *arg_ptr = (reader_arg_t*)malloc(sizeof(reader_arg_t));
+        arg_ptr->cli_fd = host_fd;
+        printf("创建主机数据同步处理协程\n");
+        ret = nty_coroutine_create(host_nty_schedule, slave_server_reader, arg_ptr);
+        printf("t\n");
+        if (ret < 0) {
+            printf("创建主机连接协程失败\n");
+            free(arg_ptr);
+            close(host_fd);
+            pthread_mutex_lock(&g_host_mutex);
+            g_host_connected = 0;
+            g_host_conn_fd = -1;
+            pthread_mutex_unlock(&g_host_mutex);
+            sleep(3);
+            continue;
+        }
+        host_fiber_id = ret;
+        printf("主机协程号 %ld\n", host_fiber_id);
+        nty_coroutine_resume(host_nty_schedule, host_fiber_id);
+        // 用select监听fd的读事件，超时10秒，避免无数据误判
+        fd_set rfd;
+        char buff[1];
+        int is_disconnect = 0;
+        // 把while改成for，限制单次循环，避免卡死
+        for (; !is_disconnect; usleep(10000)) { // 每次循环休眠10ms，给resume留时间
+            FD_ZERO(&rfd);
+            FD_SET(host_fd, &rfd);
+            struct timeval tv = {0, 500000}; // 超时500ms，非阻塞
+
+            ret = select(host_fd + 1, &rfd, NULL, NULL, &tv);
+            if (ret < 0) {
+                perror("select失败");
+                is_disconnect = 1;
+                break;
+            } else if (ret == 0) {
+                // 超时：执行resume，唤醒主机协程处理数据
+                if (host_fiber_id > 0) {
+                    printf("select超时，唤醒主机协程 %ld 处理数据\n", host_fiber_id);
+                    nty_coroutine_resume(host_nty_schedule, host_fiber_id);
+                }
+                continue;
+            }
+
+            // 有读事件：先唤醒协程处理数据，再检查断连（不抢读数据）
+            if (host_fiber_id > 0) {
+                printf("主机fd有读事件，唤醒协程 %ld 处理\n", host_fiber_id);
+                nty_coroutine_resume(host_nty_schedule, host_fiber_id);
+            }
+
+            // 仅检查断连，不读数据
+            int err = 0;
+            socklen_t err_len = sizeof(err);
+            getsockopt(host_fd, SOL_SOCKET, SO_ERROR, &err, &err_len);
+            if (err != 0) {
+                printf("主机fd=%d连接异常，错误码=%d\n", host_fd, err);
+                is_disconnect = 1;
+                break;
+            }
+        }
+
+        // 主机断连后，清理主机协程调度器（可选，不影响核心逻辑）
+        pthread_mutex_lock(&g_host_mutex);
+        g_host_connected = 0;
+        g_host_conn_fd = -1;
+        pthread_mutex_unlock(&g_host_mutex);
+        close(host_fd);
+    }
+    return NULL;
+}
+
+
+static void* slave_coro_main_thread(void* arg) {
+    // arg打包了端口和handler（避免全局变量，更规范）
+    typedef struct {
+        unsigned short port;
+        msg_handler handler;
+    } CoroThreadArg_t;
+    CoroThreadArg_t* arg_ptr = (CoroThreadArg_t*)arg;
+    
+    // 1. 绑定handler（保证协程内能调用到业务逻辑）
+    kvs_handler = arg_ptr->handler;
+
+    // 2. 创建协程调度器 → 赋值给全局nty_schedule（关键修改）
+    nty_schedule = nty_schedule_create(); // 直接用全局变量，不再创建局部schedule
+    if (nty_schedule == NULL) {
+        printf("独立线程：创建调度器失败！\n");
+        free(arg_ptr);
+        pthread_exit(NULL);
+    }
+
+    // 3. 创建主协程（slave_server）→ 用全局调度器
+    int coro_ret = nty_coroutine_create(nty_schedule, slave_server, &(arg_ptr->port));
+    if (coro_ret < 0) {
+        printf("独立线程：创建主协程失败！\n");
+        nty_schedule_destroy(nty_schedule);
+        free(arg_ptr);
+        pthread_exit(NULL);
+    }
+    printf("独立线程：主协程创建成功，开始调度\n");
+
+    // 4. 启动调度器（阻塞运行，直到所有协程退出）
+    nty_schedule_run(nty_schedule);
+
+    // 5. 销毁调度器（实际业务中需信号触发退出，此处仅占位）
+    nty_schedule_destroy(nty_schedule);
+    free(arg_ptr);
+    pthread_exit(NULL);
+}
 // 启动协程从机服务器
 int slave_ntyco_start(unsigned short port, msg_handler handler) {
     kvs_handler = handler;
-    // 创建调度器
-    nty_schedule = nty_schedule_create();
-    if (nty_schedule == NULL) {
-        printf("创建调度器失败！\n");
+
+    // 启动独立线程，连接主机
+    pthread_t connect_thread;
+    printf("创建监听线程\n");
+    int ret = pthread_create(&connect_thread, NULL, slave_connect_host_thread, NULL);
+    if(ret != 0) {
+        printf("创建连接线程失败\n");
         return -1;
     }
+    pthread_detach(connect_thread);
 
-    // 创建服务器协程
-    int ret = nty_coroutine_create(nty_schedule, slave_server, &port);
+    // ========== 删除这部分重复创建的调度器（关键修改） ==========
+    // // 创建调度器
+    // nty_schedule = nty_schedule_create();
+    // if (nty_schedule == NULL) {
+    //     printf("创建调度器失败！\n");
+    //     return -1;
+    // }
+
+    typedef struct {
+        unsigned short port;
+        msg_handler handler;
+    } CoroThreadArg_t;
+    CoroThreadArg_t* coro_arg = malloc(sizeof(CoroThreadArg_t));
+    coro_arg->port = port;
+    coro_arg->handler = handler;
+
+    // 3. 创建独立线程运行主协程+调度器
+    pthread_t coro_main_thread;
+    ret = pthread_create(&coro_main_thread, NULL, slave_coro_main_thread, coro_arg);
     if (ret != 0) {
-        printf("创建服务器协程失败！\n");
-        nty_schedule_destroy(nty_schedule);
+        printf("创建主协程线程失败\n");
+        free(coro_arg);
         return -1;
     }
+    pthread_detach(coro_main_thread); // 分离线程，避免资源泄漏
+    printf("主协程独立线程启动完成\n");
 
-    
-    // 启动调度器
-    nty_schedule_run(nty_schedule);
+    // 主线程不退出（等待信号/用户输入）
+    while (1) {
+        sleep(1); // 主线程保持存活
+    }
     
     // 销毁调度器（实际不会执行）
     nty_schedule_destroy(nty_schedule);
     return 0;
 }
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 
@@ -907,7 +1243,7 @@ void server(void *arg) {
         arg_ptr->cli_fd = cli_fd;
 
         int ret = nty_coroutine_create(nty_schedule, server_reader, arg_ptr);
-        if (ret != 0) {
+        if (ret < 0) {
             free(arg_ptr);
             close(cli_fd);
             continue;
@@ -928,7 +1264,7 @@ int ntyco_start(unsigned short port, msg_handler handler) {
 
     // 创建服务器协程
     int ret = nty_coroutine_create(nty_schedule, server, &port);
-    if (ret != 0) {
+    if (ret < 0) {
         printf("创建服务器协程失败！\n");
         nty_schedule_destroy(nty_schedule);
         return -1;

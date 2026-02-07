@@ -13,6 +13,11 @@
 #define MAX_MSG_LENGTH 1024
 #define KVS_HANDSHAKE_MAGIC 0x0791
 
+#define MASTER_IP "192.168.232.140"
+#define SLAVE_IP  "192.168.232.137"
+#define PORT      2000
+#define BATCH_CNT 50000 // 5万条测试数据
+
 // 区分客户端/从机连接
 typedef enum {
     CONN_TYPE_UNKNOWN = 0,  // 错误状态
@@ -1046,52 +1051,135 @@ void full_feature_hash_test(int connect_fd) {
 }
 
 void test_multi_point_function() {
-    /************************ 第一步：连接主机，执行所有写操作 ************************/
+    printf("========== 基础指令测试开始 ==========\n");
     char write_ip[] = "192.168.232.140";
+    char read_ip[] = "192.168.232.137";
+    uint16_t read_port = 2000;
     uint16_t write_port = 2000;
-    int write_connfd = connect_tcpserver(write_ip, write_port);
-    if(write_connfd == -1) {
-        printf("[ERROR] 连接主机失败，测试终止\n");
-        return; // 注意：void函数不能return -1，改为return
+    int master_fd = connect_tcpserver(write_ip, write_port);
+    int slave_fd = connect_tcpserver(read_ip, read_port);
+    if (master_fd < 0 || slave_fd < 0) {
+        printf("[ERROR] 连接主/从机失败，基础测试终止\n");
+        return;
     }
-    printf("===== 开始执行主机写操作 =====\n");
-    // 主机写操作边界用例（按逻辑顺序执行）
-    testcase(write_connfd, "RSET Teacher King", "OK\r\n", "MASTER-SET-正常");          // 正常SET
-    testcase(write_connfd, "RSET Teacher King", "EXIST\r\n", "MASTER-SET-重复设置");      // 边界：重复设置相同Key-Value
-    testcase(write_connfd, "RMOD Teacher Darren", "OK\r\n", "MASTER-MOD-正常");        // 正常MOD（Key存在）
-    testcase(write_connfd, "RDEL Teacher", "OK\r\n", "MASTER-DEL-正常");              // 正常DEL（Key存在）
-    testcase(write_connfd, "RDEL Teacher", "NO EXIST\r\n", "MASTER-DEL-已删除");       // 边界：删除已不存在的Key
-    testcase(write_connfd, "RMOD Teacher Tom", "NO EXIST\r\n", "MASTER-MOD-Key不存在");// 边界：修改不存在的Key
-    testcase(write_connfd, "REXIST Teacher", "UNKNOWN CMD\r\n", "MASTER-EXIST-Key不存在");// 边界：查询不存在的Key
-    testcase(write_connfd, "RSET Teacher NewKing", "OK\r\n", "MASTER-SET-重建Key");    // 正常：重建已删除的Key
 
-    /************************ 第二步：关闭主机连接，触发同步+等待 ************************/
-    printf("===== 主机写操作完成，关闭连接并等待同步 =====\n");
-    close(write_connfd); // 关闭连接：触发主机刷盘/向从机推送同步数据
-    sleep(2); // 等待2秒：给主从同步留足够时间（可根据实际网络调整）
+    // 主机基础指令测试
+    printf("===== 主机基础指令测试 =====\n");
+    testcase(master_fd, "RSET TestKey TestVal", "OK\r\n", "主机-RSET-正常");
+    testcase(master_fd, "RSET TestKey TestVal", "EXIST\r\n", "主机-RSET-重复值");
+    testcase(master_fd, "RGET TestKey", "UNKNOWN CMD\r\n", "主机-RGET-正常");
+    testcase(master_fd, "REXIST TestKey", "UNKNOWN CMD\r\n", "主机-REXIST-存在");
+    testcase(master_fd, "RMOD TestKey NewVal", "OK\r\n", "主机-RMOD-正常");
+    testcase(master_fd, "RDEL TestKey", "OK\r\n", "主机-RDEL-正常");
+    testcase(master_fd, "RDEL TestKey", "NO EXIST\r\n", "主机-RDEL-已删除");
+    testcase(master_fd, "REXIST TestKey", "UNKNOWN CMD\r\n", "主机-REXIST-不存在");
+    testcase(master_fd, "RMOD TestKey ErrVal", "NO EXIST\r\n", "主机-RMOD-不存在Key");
+    testcase(master_fd, "RGET NoneKey", "UNKNOWN CMD\r\n", "主机-RGET-不存在Key");
 
-    /************************ 第三步：连接从机，执行所有读操作验证同步 ************************/
-    // char read_ip[] = "192.168.232.137";
-    // uint16_t read_port = 2000;
-    // int read_connfd = connect_tcpserver(read_ip, read_port);
-    // if(read_connfd == -1) {
-    //     printf("[ERROR] 连接从机失败，测试终止\n");
-    //     return;
-    // }
-    // printf("===== 开始执行从机读操作（验证同步） =====\n");
-    // // 从机读操作边界用例（验证主从同步结果）
-    // testcase(read_connfd, "RGET Teacher", "NewKing\r\n", "SLAVE-GET-同步正常");        // 核心：验证重建Key的同步结果
-    // testcase(read_connfd, "RGET TestNone", "NO EXIST\r\n", "SLAVE-GET-Key不存在");     // 边界：读取不存在的Key
-    // testcase(read_connfd, "REXIST Teacher", "EXIST\r\n", "SLAVE-EXIST-同步正常");      // 正常：同步后存在性查询
-    // // 架构边界：验证从机拒写（可选开启）
-    // // testcase(read_connfd, "RSET Teacher Test", "NO EXIST\r\n", "SLAVE-拒写-SET");     
-    // // testcase(read_connfd, "RMOD Teacher Test", "NO EXIST\r\n", "SLAVE-拒写-MOD");     
-    // // testcase(read_connfd, "RDEL Teacher", "NO EXIST\r\n", "SLAVE-拒写-DEL");          
+    // 关闭主机连接，等待同步
+    close(master_fd);
+    sleep(2);
 
-    // /************************ 第四步：清理资源，输出测试完成 ************************/
-    // close(read_connfd); // 关闭从机连接
-    // printf("\n===== multi point function test(boundary case) =====\n");
-    // printf("所有边界场景测试完成，查看上方用例结果！\n");
+    // 从机基础指令测试（验证同步）
+    printf("===== 从机基础指令测试（同步验证） =====\n");
+    testcase(slave_fd, "RGET TestKey", "NO EXIST\r\n", "从机-RGET-删除后同步");
+    testcase(slave_fd, "REXIST TestKey", "NO EXIST\r\n", "从机-REXIST-删除后同步");
+    
+    // 重建Key并验证
+    master_fd = connect_tcpserver(write_ip, write_port);
+    testcase(master_fd, "RSET TestKey FinalVal", "OK\r\n", "主机-RSET-重建Key");
+    close(master_fd);
+    sleep(2);
+    testcase(slave_fd, "RGET TestKey", "FinalVal\r\n", "从机-RGET-重建后同步");
+    testcase(slave_fd, "REXIST TestKey", "EXIST\r\n", "从机-REXIST-重建后同步");
+
+    // 清理
+    close(slave_fd);
+    printf("========== 基础指令测试结束 ==========\n\n");
+}
+
+// 发送指令并接收响应
+int send_cmd(int fd, const char *cmd, char *resp, int resp_len) {
+    if (fd < 0) return -1;
+    memset(resp, 0, resp_len);
+    ssize_t sent = send(fd, cmd, strlen(cmd), 0);
+    if (sent <= 0) return -1;
+    ssize_t recved = recv(fd, resp, resp_len-1, 0);
+    if (recved <= 0) return -1;
+    return 0;
+}
+
+// 5万条批量测试+失效率统计
+void test_batch_5w() {
+    printf("========== 5万条数据批量测试开始 ==========\n");
+    int master_fd = connect_tcpserver(MASTER_IP, PORT);
+    int slave_fd = connect_tcpserver(SLAVE_IP, PORT);
+    if (master_fd < 0 || slave_fd < 0) {
+        printf("[ERROR] 连接主/从机失败，批量测试终止\n");
+        return;
+    }
+
+    // 第一步：主机写入5万条数据
+    printf("===== 主机写入5万条数据（Key=BatchKey_0~49999） =====\n");
+    char cmd[128] = {0};
+    char expect[32] = "OK\r\n";
+    clock_t start = clock();
+    for (int i = 0; i < BATCH_CNT; i++) {
+        snprintf(cmd, sizeof(cmd), "RSET BatchKey_%d Val_%d", i, i);
+        send_cmd(master_fd, cmd, (char*)expect, sizeof(expect)); // 只发送，不校验（提速）
+        if (i % 10000 == 0) { // 每1万条打印进度
+            printf("  已写入 %d 条...\n", i);
+        }
+    }
+    clock_t end = clock();
+    double write_time = (double)(end - start) / CLOCKS_PER_SEC;
+    printf("===== 主机写入完成，耗时 %.2f 秒 =====\n", write_time);
+
+    // 第二步：关闭主机连接，等待同步
+    close(master_fd);
+    printf("===== 等待主从同步（3秒） =====\n");
+    sleep(3);
+
+    // 第三步：从机读取5万条数据，统计失效率
+    printf("===== 从机读取5万条数据，验证同步 =====\n");
+    int success = 0, fail = 0;
+    char resp[128] = {0};
+    start = clock();
+    for (int i = 0; i < BATCH_CNT; i++) {
+        // 构造读取指令
+        snprintf(cmd, sizeof(cmd), "RGET BatchKey_%d", i);
+        // 构造预期响应
+        char exp_val[32] = {0};
+        snprintf(exp_val, sizeof(exp_val), "Val_%d\r\n", i);
+        // 发送并校验
+        int ret = send_cmd(slave_fd, cmd, resp, sizeof(resp));
+        if (ret < 0) {
+            fail++;
+        } else if (strcmp(resp, exp_val) == 0) {
+            success++;
+        } else {
+            fail++;
+            if (i % 10000 == 0) { // 每1万条打印失败示例
+                printf("  读取BatchKey_%d失败：预期'%s'，实际'%s'\n", i, exp_val, resp);
+            }
+        }
+    }
+    end = clock();
+    double read_time = (double)(end - start) / CLOCKS_PER_SEC;
+
+    // 统计结果
+    double fail_rate = (double)fail / BATCH_CNT * 100;
+    printf("\n===== 5万条数据批量测试统计 =====\n");
+    printf("  总条数：%d\n", BATCH_CNT);
+    printf("  成功条数：%d\n", success);
+    printf("  失败条数：%d\n", fail);
+    printf("  失效率：%.4f%%\n", fail_rate);
+    printf("  主机写入耗时：%.2f 秒（%.0f 条/秒）\n", write_time, BATCH_CNT/write_time);
+    printf("  从机读取耗时：%.2f 秒（%.0f 条/秒）\n", read_time, BATCH_CNT/read_time);
+
+    // 清理
+    close(slave_fd);
+    printf("========== 5万条数据批量测试结束 ==========\n\n");
 }
 
 // 多点服务性能测试：9读1写比例，充分发挥读写分离性能优势（写服只写，读服只读）
@@ -1164,10 +1252,15 @@ int main() {
     // rbtree_testcase(write_fd);
 
 
-    #if 1
+    #if 0
     printf("========== 两点服务功能测试开始 ==========\n");
         test_multi_point_function();
     printf("========== 两点服务功能测试结束 ==========\n\n");
+    #endif
+    #if 1
+    printf("========== 两点服务功能批量测试开始 ==========\n");
+        test_batch_5w();
+    printf("========== 两点服务功能批量测试结束 ==========\n\n");
     #endif
 
     #if 0

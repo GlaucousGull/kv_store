@@ -34,7 +34,7 @@
 #define mp_align_ptr_down(p, alignment) (void *)(((size_t)p) & ~(alignment-1))
 
 
-// 内存池默认块数（优化命名：移除双下划线，符合C标准+项目kvs前缀规范）
+// 内存池默认块数
 #define KVS_BLK_NUM (1 << 16)
 
 // 二级内存池架构自适应初始化宏（核心逻辑不变，优化兼容性+安全性+可读性）

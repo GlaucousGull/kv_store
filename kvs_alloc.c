@@ -235,7 +235,7 @@ void kvs_l2_alloc_destroy(kvs_l2_alloc_cb_t* l2_cb) {
 void *kvs_l2_alloc_malloc(kvs_l2_alloc_cb_t* inst, size_t size) {
     // 参数校验
     if(inst && size == 0) {
-        printf("inst = %p, size = %d\n", inst, size);
+        printf("inst = %p, size = %zu\n", inst, size);
         printf("内存池句柄未初始化或内存分配未定义行为\n");
         return NULL;
     }
@@ -246,7 +246,7 @@ void *kvs_l2_alloc_malloc(kvs_l2_alloc_cb_t* inst, size_t size) {
     printf("t\n");
     while(cur_level) {
         if(cur_level->blk_size >= size) {
-            printf("分配大小%d\n", cur_level->blk_size);
+            printf("分配大小%zu\n", cur_level->blk_size);
             return kvs_mempool_alloc(cur_level);
         }
         cur_level = cur_level->next_level;
