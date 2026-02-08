@@ -1943,7 +1943,7 @@ int kvs_protocol_host(char* msg, int length, char* response) {
     char msg_copy[1024] = {0};
     strncpy(msg_copy, msg, length);
 
-    printf("执行指令msg = %s\n", msg);
+    // printf("执行指令msg = %s\n", msg);
 
     // 解析指令
     char* tokens[KVS_MAX_TOKENS]; // 指针数组
@@ -2234,7 +2234,7 @@ int kvs_filter_protocol_slave(char** tokens, int count, char* response) {
 int kvs_protocol_slave(char* msg, int length, char* response) {
     if(!msg || !response || length <= 0) return -1;
 
-    printf("%s\n", msg);
+    // printf("%s\n", msg);
     // 拷贝一份数据
     char msg_copy[1024] = {0};
     strncpy(msg_copy, msg, length);
@@ -2262,7 +2262,7 @@ void slave_program(char modther) {
         // }
     #endif
     // 初始服务端
-    uint16_t port = 5000;
+    uint16_t port = 2000;
     // 初始化容器
     if(kvs_container_create(&global_rbtree) != 0) {
         printf("容器创建失败\n");

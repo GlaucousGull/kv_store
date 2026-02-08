@@ -65,6 +65,7 @@ extern int ntyco_start(unsigned short port, msg_handler handler);
 
 // 主机同步给从机的接口
 extern int sync_data_to_slaves(const char *data, int len);
+extern int sync_data_to_slave(const char *data, int len);
 extern int slave_ntyco_start(unsigned short port, msg_handler handler);
 extern int host_ntyco_start(unsigned short port, msg_handler handler);
 

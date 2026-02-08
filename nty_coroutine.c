@@ -96,7 +96,7 @@ int nty_coroutine_create(nty_schedule_t *schedule, nty_coroutine_func func, void
 	co->func = func;
 	co->arg = arg;
 	co->cid = fiber_num++;
-	printf("创建协程，协程号为 %ld\n", co->cid);
+	// printf("创建协程，协程号为 %ld\n", co->cid);
 	schedule->coroutine_num++;
 	schedule->max_cid = co->cid;
 

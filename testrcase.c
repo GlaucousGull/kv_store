@@ -1252,12 +1252,12 @@ int main() {
     // rbtree_testcase(write_fd);
 
 
-    #if 0
+    #if 1
     printf("========== 两点服务功能测试开始 ==========\n");
         test_multi_point_function();
     printf("========== 两点服务功能测试结束 ==========\n\n");
     #endif
-    #if 1
+    #if 0
     printf("========== 两点服务功能批量测试开始 ==========\n");
         test_batch_5w();
     printf("========== 两点服务功能批量测试结束 ==========\n\n");
