@@ -896,7 +896,7 @@ int kv_full_persist_init(const char* full_filename) {
 // 销毁全量持久化句柄
 void kv_full_persist_destroy() {
     if(!g_kv_full_persist_handle) {
-        fprintf(stderr, "句柄为空，无法销毁");
+        fprintf(stderr, "句柄为空，无法销毁\n");
     }
 
     kv_persistence_destroy(g_kv_full_persist_handle);
@@ -1474,7 +1474,7 @@ void display_persistence(char modther) {
     }
     // printf("容器创建成功\n");
 
-    if(modther == 'F') {
+    if(modther == 'F' || modther == 'f') {
         // 初始化全量持久化句柄
         kv_full_persist_init(g_full_filename);
         
@@ -1486,7 +1486,7 @@ void display_persistence(char modther) {
     #elif (NETWORK_SELECT == NETWORK_NTYCO)
         ntyco_start(port, kvs_full_persistence);
     #endif
-    }else if(modther == 'I') {
+    }else if(modther == 'I' || modther == 'i') {
         // 初始化增量持久化句柄
         kv_incr_persist_init(g_incr_filename);
         // 启动服务器服务
@@ -1503,6 +1503,11 @@ void display_persistence(char modther) {
     kvs_l2_alloc_destroy(global_mempool);
     #endif
     // 销毁容器
+    if(modther == 'F' || modther == 'f') {
+        kv_full_persist_destroy();
+    }else if(modther == 'I' || modther == 'i') {
+        kv_incr_persist_destroy();
+    }
     kv_full_persist_destroy();
 }
 
@@ -2007,7 +2012,6 @@ void host_program(char modther) {
     
     
     // 销毁容器
-    kv_full_persist_destroy();
     #if ENABLE_MEMPOOL
     kvs_l2_alloc_destroy(global_mempool);
     #endif
@@ -2280,8 +2284,6 @@ void slave_program(char modther) {
     #endif
     
     
-    // 销毁容器
-    kv_full_persist_destroy();
     #if ENABLE_MEMPOOL
     kvs_l2_alloc_destroy(global_mempool);
     #endif
@@ -2300,7 +2302,7 @@ int main(int argc, char *argv[]) {
     {
     case 'O':
     case 'o':
-    display_store(param);
+        display_store(param);
         break;
     case 'F':
     case 'f':
