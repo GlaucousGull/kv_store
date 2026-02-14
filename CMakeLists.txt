@@ -47,7 +47,6 @@ set(CORE_SOURCES
 
 # 测试源文件（单独分离）
 set(TEST_SOURCES
-    testpersistaence.c    # 注意：文件名拼写错误（persistaence→persistence）
     testrcase.c
 )
 
@@ -65,17 +64,10 @@ set_target_properties(server PROPERTIES
     OBJECT_OUTPUT_DIRECTORY_RELEASE ${OBJ_OUTPUT_DIR}
 )
 
-# 2. 测试程序：bin/testpersistaence（核心+测试，移除主函数文件）
-# 先复制核心源文件列表，再移除主函数文件（修正原错误写法）
-set(TEST_CORE_SOURCES ${CORE_SOURCES})
-list(REMOVE_ITEM TEST_CORE_SOURCES kv_strore.c)
-# 合并测试源文件
-add_executable(testpersistaence 
-    ${TEST_CORE_SOURCES} 
-    ${TEST_SOURCES}
-)
-# 设置测试程序的中间文件输出到lib/obj
-set_target_properties(testpersistaence PROPERTIES
+# 生成测试程序目标
+add_executable(client ${TEST_SOURCES})
+# 设置测试程序的中间文件输出路径
+set_target_properties(client PROPERTIES
     OBJECT_OUTPUT_DIRECTORY ${OBJ_OUTPUT_DIR}
     OBJECT_OUTPUT_DIRECTORY_DEBUG ${OBJ_OUTPUT_DIR}
     OBJECT_OUTPUT_DIRECTORY_RELEASE ${OBJ_OUTPUT_DIR}
@@ -88,7 +80,7 @@ target_link_libraries(server
     uring
     rt
 )
-target_link_libraries(testpersistaence
+target_link_libraries(client
     pthread
     crypto
     uring
