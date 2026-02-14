@@ -1,16 +1,17 @@
+#include <time.h>               // CLOCK_REALTIME、clock_gettime、struct timespec
+#include <sys/time.h>           // gettimeofday、struct timeval
+#include <errno.h>              // 错误码（EAGAIN、EBADF等）
+#include <stdlib.h>             // malloc/free、NULL
+#include <string.h>             // memcpy/strstr/strcmp/memset等
+#include <unistd.h>             // close/recv/send/usleep等
+#include <fcntl.h>              // fcntl（设置非阻塞）
+#include <pthread.h>            // 线程/互斥锁/条件变量
+#include <sys/socket.h>         // socket/connect/accept/setsockopt等
+#include <netinet/in.h>         // sockaddr_in、htons/ntohs等
+#include <netinet/tcp.h>        // TCP_KEEPIDLE/TCP_KEEPINTVL等
+#include <arpa/inet.h>          // inet_pton/inet_ntop
+#include <sys/select.h>         // select/fd_set等
 #include "nty_coroutine.h"
-#include <arpa/inet.h>
-#include <stdlib.h>  // 用于malloc/free
-#include <unistd.h>  // 用于close/recv/send
-#include <fcntl.h>   // 新增：设置非阻塞需要
-#include <errno.h>   // 新增：处理EAGAIN错误
-#include <pthread.h>
-#include <netinet/tcp.h>
-#include <arpa/inet.h>
-#include <sys/select.h>
-#include <string.h>
-#include <time.h>
-#include <sys/time.h>
 #define ENABLE_MEMPOOL 0
 
 
@@ -206,17 +207,19 @@ int sync_data_to_slave(const char* data, int len) {
     // 加锁入队（线程安全）
     pthread_mutex_lock(&g_queue_mutex);
 
+    // printf("数据同步: %s\n", data);
     // 队列满了，阻塞
     int next_tail = (g_queue_tail + 1) % SYNC_QUEUE_MAX;
     while (next_tail == g_queue_head) {
+        // printf("等待同步线程完成数据同步\n");
         pthread_cond_wait(&g_queue_cond, &g_queue_mutex);
     }
     
     // 复制数据到队列中
-    g_sync_queue[next_tail].data = kvs_malloc(len + 2);
-    memcpy(g_sync_queue[next_tail].data, data, len);
-    memcpy(g_sync_queue[next_tail].data + len, "\r\n", 2);
-    g_sync_queue->len = len + 2;
+    g_sync_queue[g_queue_tail].data = kvs_malloc(len + 2);
+    memcpy(g_sync_queue[g_queue_tail].data, data, len);
+    memcpy(g_sync_queue[g_queue_tail].data + len, "\r\n", 2);
+    g_sync_queue[g_queue_tail].len = len + 2;
     g_queue_tail = next_tail;
 
     pthread_cond_signal(&g_queue_cond); // 唤醒批量同步线程
@@ -227,28 +230,61 @@ int sync_data_to_slave(const char* data, int len) {
 
 // 线程同步函数（消费者）
 void* batch_sync_coroutine(void* arg) {
-    char* batch_buf[4096] = {0}; // 批量写入缓冲区
-    int batch_len = 0;  // 长度
-    int batch_count = 0;    //
-    const int BATCH_THRESHOLD = 200;    // 每 200 条批量同步一次
+    char batch_buf[8192] = {0}; // 正确的字符缓冲区
+    int batch_len = 0;
+    int batch_count = 0;
+    const int BATCH_THRESHOLD = 200;
+    const int SYNC_TIMEOUT_MS = 3000; // 超时时间：1000ms内没新数据，即使没攒够200条也发送
 
     while(1) {
         pthread_mutex_lock(&g_queue_mutex);
 
-        // 队列为空阻塞线程
-        while(g_queue_tail == g_queue_head) {
-            g_sync_complate = 1; // 队列为空，标记同步完成
-            pthread_cond_signal(&g_queue_cond); // 唤醒等待的客户端线程
-            pthread_cond_wait(&g_queue_cond, &g_queue_mutex);
-            g_sync_complate = 0;    //有新数据，取消标记
+        // 队列为空时，先判断是否有未发送的批量数据（避免攒了一部分数据但一直等）
+        if (g_queue_tail == g_queue_head) {
+            g_sync_complate = 1;
+            pthread_cond_signal(&g_queue_cond);
+            
+            // 若已有批量数据（没攒够200条但超时），先发送再等待
+            if (batch_count > 0) {
+                pthread_mutex_unlock(&g_queue_mutex);
+                goto send_batch; // 跳转到发送逻辑
+            }
+            
+            // 队列为空且无批量数据，阻塞等待新数据
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_nsec += SYNC_TIMEOUT_MS * 1000000; // 超时100ms
+            if (ts.tv_nsec >= 1000000000) {
+                ts.tv_sec += 1;
+                ts.tv_nsec -= 1000000000;
+            }
+            // 带超时的等待：3000ms内没新数据就退出等待
+            pthread_cond_timedwait(&g_queue_cond, &g_queue_mutex, &ts);
+            g_sync_complate = 0;
+            pthread_mutex_unlock(&g_queue_mutex);
+            continue;
         }
 
-        // 从队列取数据，等待一百条数据，发送
-        while(g_queue_head != g_queue_tail && batch_count < BATCH_THRESHOLD && batch_len < sizeof(batch_buf)) {
+        // 从队列取数据，攒数据（不立即发送）
+        while(g_queue_head != g_queue_tail && batch_count < BATCH_THRESHOLD) {
             sync_item_t* item = &g_sync_queue[g_queue_head];
-            int copy_len = min(item->len, sizeof(batch_buf) - batch_len);
-            memcpy(batch_buf + batch_len, item->data, copy_len);
-            batch_len += copy_len;
+            if (item->data == NULL || item->len <= 0 || item->len > 8192) {
+                printf("无效同步数据：data=%p, len=%d\n", item->data, item->len);
+                kvs_free(item->data);
+                item->data = NULL;
+                g_queue_head = (g_queue_head + 1) % SYNC_QUEUE_MAX;
+                continue;
+            }
+
+            // 关键：判断当前item的长度是否超过缓冲区剩余空间
+            if (batch_len + item->len > sizeof(batch_buf)) {
+                printf("缓冲区剩余空间不足，停止取数据（已攒%d条）\n", batch_count);
+                break; // 不再取数据，避免溢出
+            }
+
+            // 完整复制数据（无截断）
+            memcpy(batch_buf + batch_len, item->data, item->len);
+            batch_len += item->len;
             batch_count++;
 
             kvs_free(item->data);
@@ -259,28 +295,45 @@ void* batch_sync_coroutine(void* arg) {
         pthread_cond_signal(&g_queue_cond);
         pthread_mutex_unlock(&g_queue_mutex);
 
-        // 批量发给从机
-        if(batch_len > 0 && g_slave_connected == 1 && g_slave_conn_fd > 0) {
-            ssize_t sent_len = send(g_slave_conn_fd, batch_buf, batch_len, 0);
-            if(sent_len == batch_len) {
-                // 确认从机收到数据
-                char recv_buf[128] = {0};
-                recv(g_slave_conn_fd, recv_buf, 128, 0);
-                if(strcmp(recv_buf, "BATCH_OK\r\n") == 0) {
-                    printf("批量同步成功: %d条数据\n", batch_count);
-                }else {
-                    printf("批量同步失败: %d条数据\n", batch_count);
+send_batch:
+        // 满足以下任一条件才发送：
+        // 1. 攒够200条  2. 缓冲区满  3. 队列空且有数据（超时）
+        if (batch_count >= BATCH_THRESHOLD || batch_len >= sizeof(batch_buf) || 
+            (batch_count > 0 && g_queue_head == g_queue_tail)) {
+            
+            // printf("d\n"); // 调试：触发发送
+            if(batch_len > 0 && g_slave_connected == 1 && g_slave_conn_fd > 0) {
+                // 发送前先检查fd是否有效（修复从机断连问题）
+                int err = 0;
+                socklen_t err_len = sizeof(err);
+                getsockopt(g_slave_conn_fd, SOL_SOCKET, SO_ERROR, &err, &err_len);
+                if (err != 0) {
+                    printf("从机连接异常，fd=%d, err=%d\n", g_slave_conn_fd, err);
+                    g_slave_connected = 0;
+                } else {
+                    ssize_t sent_len = send(g_slave_conn_fd, batch_buf, batch_len, MSG_NOSIGNAL);
+                    if(sent_len == batch_len) {
+                        char recv_buf[128] = {0};
+                        struct timeval tv = {1, 0};
+                        setsockopt(g_slave_conn_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+                        ssize_t recv_len = recv(g_slave_conn_fd, recv_buf, sizeof(recv_buf)-1, 0);
+                        // if(recv_len > 0 && strcmp(recv_buf, "BATCH_OK\r\n") == 0) {
+                        //     // printf("批量同步成功: %d条数据，总长度%d字节\n", batch_count, batch_len);
+                        // }else {
+                        //     printf("批量同步失败: 从机响应异常(%s)或超时\n", recv_buf);
+                        // }
+                    }else {
+                        printf("批量同步失败：发送%zd/%d字节\n", sent_len, batch_len);
+                        g_slave_connected = 0;
+                    }
                 }
-            }else {
-                printf("批量同步失败：发送%zd/%d字节\n", sent_len, batch_len);
-                g_slave_connected = 0;
             }
-        }
 
-        // 重置缓冲区
-        memset(batch_buf, 0, sizeof(batch_buf));
-        batch_len = 0;
-        batch_count = 0;
+            // 重置批量缓冲区
+            memset(batch_buf, 0, sizeof(batch_buf));
+            batch_len = 0;
+            batch_count = 0;
+        }
 
         usleep(1000);
     }
@@ -1021,7 +1074,7 @@ void slave_server(void* arg) {
 // 从机连接的累计缓冲区结构体
 typedef struct {
     int fd;
-    char recv_buf[8192]; // 增大缓冲区到8K，容纳更多批量数据
+    char recv_buf[16384]; // 增大缓冲区到8K，容纳更多批量数据
     int buf_len;         // 缓冲区中有效数据长度
 } slave_conn_buf_t;
 
@@ -1031,7 +1084,7 @@ void recv_and_process_host_sync(void* arg) {
     kvs_free(arg_ptr);
     int ret = 0;
 
-    // 初始化累计接收缓冲区（处理半包+粘包）
+    // 初始化累计缓冲区（增大到16K，避免溢出）
     slave_conn_buf_t *conn_buf = kvs_malloc(sizeof(slave_conn_buf_t));
     if (!conn_buf) {
         close(fd);
@@ -1043,80 +1096,88 @@ void recv_and_process_host_sync(void* arg) {
 
     while (1) {
         char temp_buf[4096] = {0};
-        // 非阻塞recv，接收主机批量同步的数据
         ret = recv(fd, temp_buf, sizeof(temp_buf), MSG_DONTWAIT);
         
         if (ret > 0) {
-            // 累计接收数据，处理半包
-            // 检查缓冲区是否溢出（简单处理：截断，避免内存越界）
+            // 严格限制缓冲区大小，避免溢出
             if (conn_buf->buf_len + ret > sizeof(conn_buf->recv_buf)) {
-                printf("从机fd=%d接收缓冲区溢出，截断数据\n", fd);
-                ret = sizeof(conn_buf->recv_buf) - conn_buf->buf_len;
-                if (ret <= 0) {
-                    continue;
-                }
+                printf("从机fd=%d接收缓冲区溢出，清空重置\n", fd);
+                conn_buf->buf_len = 0;
+                memset(conn_buf->recv_buf, 0, sizeof(conn_buf->recv_buf));
+                continue;
             }
-            // 把新接收的数据追加到累计缓冲区末尾
             memcpy(conn_buf->recv_buf + conn_buf->buf_len, temp_buf, ret);
             conn_buf->buf_len += ret;
 
-            // 循环拆分所有完整指令
+            // 拆包时跳过无效数据（无\r\n的截断数据）
             char *pos = NULL;
-            // 只要能找到\r\n，就拆分一条完整指令
-            while ((pos = strstr(conn_buf->recv_buf, "\r\n")) != NULL) {
-                int cmd_len = pos - conn_buf->recv_buf; // 指令长度（不含\r\n）
-                if (cmd_len > 0) { // 跳过空指令
-                    char response[128] = {0};
-                    // 处理单条指令（RSET）
-                    int slength = kvs_handler(conn_buf->recv_buf, cmd_len, response);
-                    (void)slength; // 忽略响应，批量同步不需要单条响应
+            int process_count = 0; // 限制单次处理条数，避免死循环
+            while ((pos = strstr(conn_buf->recv_buf, "\r\n")) != NULL && process_count < 1000) {
+                process_count++;
+                int cmd_len = pos - conn_buf->recv_buf;
+                if (cmd_len > 0) {
+                    // 过滤明显无效的指令（长度过短，比如只有"V"）
+                    if (cmd_len < 5) { // 最小有效指令如"RSET a b"至少5字符
+                        printf("从机fd=%d跳过无效短指令：%.*s\n", fd, cmd_len, conn_buf->recv_buf);
+                    } else {
+                        char response[128] = {0};
+                        int slength = kvs_handler(conn_buf->recv_buf, cmd_len, response);
+                        (void)slength;
+                        // printf("从机处理指令：%.*s\n", cmd_len, conn_buf->recv_buf); // 打印完整指令，验证序号
+                    }
                 }
 
                 // 移动缓冲区，处理剩余数据
                 int remain_len = conn_buf->buf_len - (pos - conn_buf->recv_buf + 2);
                 if (remain_len > 0) {
-                    // 把未处理的剩余数据移到缓冲区开头（处理粘包/半包）
                     memmove(conn_buf->recv_buf, pos + 2, remain_len);
                 }
                 conn_buf->buf_len = remain_len;
                 memset(conn_buf->recv_buf + remain_len, 0, sizeof(conn_buf->recv_buf) - remain_len);
             }
 
-            // 所有指令处理完成，返回批量确认
-            if (conn_buf->buf_len == 0) { // 缓冲区空，说明所有指令处理完
-                char send_buf[16] = "BATCH_OK\r\n";
-                int send_len = strlen(send_buf);
-                // 阻塞发送，确保主机收到确认（批量同步不追求极致性能，优先可靠性）
-                ret = send(fd, send_buf, send_len, 0);
-                if (ret != send_len) {
-                    printf("从机fd=%d发送BATCH_OK失败\n", fd);
-                } else {
-                    printf("从机批量处理完成，返回BATCH_OK\n");
+            // ========== 修复3：无完整指令时，超时清空无效数据 ==========
+            if (pos == NULL && conn_buf->buf_len > 0) {
+                static long long last_clean_time = 0;
+                long long now = time(NULL);
+                // 超过5秒无完整指令，清空缓冲区（处理残留的截断数据）
+                if (now - last_clean_time > 5) {
+                    // printf("从机fd=%d缓冲区残留无效数据，清空（长度%d）\n", fd, conn_buf->buf_len);
+                    conn_buf->buf_len = 0;
+                    memset(conn_buf->recv_buf, 0, sizeof(conn_buf->recv_buf));
+                    last_clean_time = now;
                 }
             }
 
+            // 所有指令处理完成后返回BATCH_OK
+            if (conn_buf->buf_len == 0) {
+                char send_buf[16] = "BATCH_OK\r\n";
+                int send_len = strlen(send_buf);
+                ret = send(fd, send_buf, send_len, 0);
+                // if (ret != send_len) {
+                //     printf("从机fd=%d发送BATCH_OK失败\n", fd);
+                // } else {
+                //     printf("从机批量处理完成，返回BATCH_OK（共处理%d条）\n", process_count);
+                // }
+            }
+
         } else if (ret == 0) {
-            // 主机关闭连接
             printf("主机fd=%d关闭连接\n", fd);
             break;
         } else {
-            // 无数据时yield，让出CPU
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
                 nty_schedule_t *cur_schedule = (fd == g_host_conn_fd) ? host_nty_schedule : nty_schedule;
                 if (cur_schedule) nty_coroutine_yield(cur_schedule);
                 continue;
             }
-            // 其他错误，关闭fd
             perror("从机recv错误");
             break;
         }
 
-        // yield协程，让出CPU
         nty_schedule_t *cur_schedule = (fd == g_host_conn_fd) ? host_nty_schedule : nty_schedule;
         if (cur_schedule) nty_coroutine_yield(cur_schedule);
     }
 
-    // 清理资源
     kvs_free(conn_buf);
     close(fd);
 }
