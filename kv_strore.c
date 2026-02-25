@@ -2238,7 +2238,7 @@ int kvs_filter_protocol_slave(char** tokens, int count, char* response) {
 int kvs_protocol_slave(char* msg, int length, char* response) {
     if(!msg || !response || length <= 0) return -1;
 
-    printf("%s\n", msg);
+    // printf("%s\n", msg);
     // 拷贝一份数据
     char msg_copy[1024] = {0};
     strncpy(msg_copy, msg, length);

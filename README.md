@@ -1,92 +1,103 @@
 # kv_store
+轻量级主从同步键值存储系统（基于C语言协程实现）
 
+## 项目简介
+本项目是一款面向局域网场景的轻量级键值（KV）存储服务，基于自定义`nty_coroutine`协程库实现非阻塞网络IO，采用主从架构保障数据可用性。系统支持**全量持久化、增量持久化、主从批量同步**三大核心能力，并针对内存管理做了专项优化，兼顾数据一致性、网络效率与存储可靠性。
 
+核心特性：
+1. **协程驱动**：非阻塞IO模型，避免线程切换开销，提升并发处理能力；
+2. **数据安全**：支持全量/增量两种持久化策略，确保服务重启后数据不丢失；
+3. **高效同步**：主从批量同步机制，减少网络交互，保障数据一致性；
+4. **内存优化**：内置内存池管理，降低内存碎片，减少程序退出后内存残留。
 
-## Getting started
+## 环境要求
+| 依赖项         | 版本/要求                          |
+|----------------|------------------------------------|
+| 操作系统       | Linux（Ubuntu 20.04+/CentOS 7+）|
+| 编译器         | GCC 9.0 及以上                     |
+| 依赖库         | pthread（线程）、rt（实时库）|
+| 网络环境       | 主从机处于同一局域网，网络互通     |
+| 硬件参考       | 4核8G Linux虚拟机                  |
 
-To make it easy for you to get started with GitLab, here's a list of recommended next steps.
+## 快速开始
 
-Already a pro? Just edit this README.md and make it your own. Want to make it easy? [Use the template at the bottom](#editing-this-readme)!
+### 1. 克隆代码与编译
+> 注：CMake配置已默认将可执行文件输出到`bin`目录，无需手动拷贝
+```bash
+# 克隆代码
+cd /your/workspace
+git clone https://github.com/GlaucousGull/kv_store.git
+cd kv_store
 
-## Add your files
+# 创建目录并编译
+mkdir bin
+mkdir -p build && cd build
+cmake ..       # 配置编译规则（指定输出目录为../bin）
+make           # 编译所有可执行文件（server/client直接输出到bin）
+make server    # 单独编译服务端（输出到bin）
+make client    # 单独编译客户端（输出到bin）
 
-- [ ] [Create](https://docs.gitlab.com/ee/user/project/repository/web_editor.html#create-a-file) or [upload](https://docs.gitlab.com/ee/user/project/repository/web_editor.html#upload-a-file) files
-- [ ] [Add files using the command line](https://docs.gitlab.com/ee/gitlab-basics/add-file.html#add-a-file-using-the-command-line) or push an existing Git repository with the following command:
+# 进入bin目录运行程序
+cd ../bin
 
-```
-cd existing_repo
-git remote add origin http://gitlab.0voice.com/shijunhao/kv_store.git
-git branch -M main
-git push -uf origin main
-```
+# 主机模式（核心：接收请求+同步从机）
+./server h  # 或 ./server H
+# 从机模式（核心：连接主机+接收同步）→ 需修改源码host_ip
+./server s  # 或 ./server S
 
-## Integrate with your tools
+# 功能展示模式（本地）
+./server o  # 普通KV存储展示（无网络）
+./server f  # 全量持久化展示
+./server i  # 增量持久化展示
+./server m  # 内存池功能展示（验证内存优化效果）
 
-- [ ] [Set up project integrations](http://gitlab.0voice.com/shijunhao/kv_store/-/settings/integrations)
+# 1. 普通KV测试（支持指定IP）
+./client op 192.168.232.140  # 主机性能测试
+./client op 192.168.232.137  # 从机性能测试
 
-## Collaborate with your team
+# 2. 持久化测试（使用源码硬编码IP）
+./client fp  # 全量持久化性能测试
+./client ip  # 增量持久化性能测试
 
-- [ ] [Invite team members and collaborators](https://docs.gitlab.com/ee/user/project/members/)
-- [ ] [Create a new merge request](https://docs.gitlab.com/ee/user/project/merge_requests/creating_merge_requests.html)
-- [ ] [Automatically close issues from merge requests](https://docs.gitlab.com/ee/user/project/issues/managing_issues.html#closing-issues-automatically)
-- [ ] [Enable merge request approvals](https://docs.gitlab.com/ee/user/project/merge_requests/approvals/)
-- [ ] [Automatically merge when pipeline succeeds](https://docs.gitlab.com/ee/user/project/merge_requests/merge_when_pipeline_succeeds.html)
+# 3. 主从分布式测试（仅批量，使用硬编码IP）
+./client db  # 5万条数据批量同步测试
 
-## Test and Deploy
+### 性能指标汇总表
+| 测试场景                | 测试指令                          | 耗时(ms) | QPS  | 验证结果                          |
+|-------------------------|-----------------------------------|----------|------|-----------------------------------|
+| 普通KV性能测试（主机）| ./client op 192.168.232.140       | 25559    | 3521 | 数据读写100%成功，无错误          |
+| 普通KV性能测试（从机）| ./client op 192.168.232.137       | 61200    | 1470 | 数据读写100%成功，无错误          |
+| 全量持久化性能测试      | ./client fp                       | 25913    | 3473 | 持久化开销极小，接近内存读写性能  |
+| 增量持久化性能测试      | ./client ip                       | 28210    | 3190 | 增量写性能略优，适合高频更新场景  |
+| 主从分布式批量测试（5万条） | ./client db                       | 主机15286/从机34917 | 主机3270/从机1431 | 同步成功率100%，无丢失/重复       |
+| 多节点混合读写测试（9读1写） | ./client dp                       | 67964    | 1471 | 读写混合场景性能稳定，无数据冲突 |
 
-Use the built-in continuous integration in GitLab.
+# 核心输出结果
+========== 5万条数据批量测试开始 ==========
+===== 主机写入5万条数据（Key=BatchKey_0~49999） =====
+  已写入 0 条... 10000 条... 20000 条... 30000 条... 40000 条...
+===== 主机写入完成，耗时 15286ms, qps = 3270=====
+===== 等待主从同步（最长60秒） =====
+同步超时，继续读取验证
+===== 5万条数据批量测试统计 =====
+  总条数：50000  成功条数：50000  失败条数：0  失效率：0.0000%
+  从机读取耗时：34917ms, qps: 1431
+========== 5万条数据批量测试结束 ==========
 
-- [ ] [Get started with GitLab CI/CD](https://docs.gitlab.com/ee/ci/quick_start/index.html)
-- [ ] [Analyze your code for known vulnerabilities with Static Application Security Testing(SAST)](https://docs.gitlab.com/ee/user/application_security/sast/)
-- [ ] [Deploy to Kubernetes, Amazon EC2, or Amazon ECS using Auto Deploy](https://docs.gitlab.com/ee/topics/autodevops/requirements.html)
-- [ ] [Use pull-based deployments for improved Kubernetes management](https://docs.gitlab.com/ee/user/clusters/agent/)
-- [ ] [Set up protected environments](https://docs.gitlab.com/ee/ci/environments/protected_environments.html)
+# 9读1写混合场景测试
+./client dp
+multi point perf test(9 read 1 write) --> time_used: 67964ms, qps: 1471
 
-***
+# 全量持久化性能测试
+./client fp
+rbtree testcase --> time_used: 25913, qps: 3473
 
-# Editing this README
+# 增量持久化性能测试
+./client ip
+rbtree testcase --> time_used: 28210, qps: 3190
 
-When you're ready to make this README your own, just edit this file and use the handy template below (or feel free to structure it however you want - this is just a starting point!). Thank you to [makeareadme.com](https://www.makeareadme.com/) for this template.
-
-## Suggestions for a good README
-Every project is different, so consider which of these sections apply to yours. The sections used in the template are suggestions for most open source projects. Also keep in mind that while a README can be too long and detailed, too long is better than too short. If you think your README is too long, consider utilizing another form of documentation rather than cutting out information.
-
-## Name
-Choose a self-explaining name for your project.
-
-## Description
-Let people know what your project can do specifically. Provide context and add a link to any reference visitors might be unfamiliar with. A list of Features or a Background subsection can also be added here. If there are alternatives to your project, this is a good place to list differentiating factors.
-
-## Badges
-On some READMEs, you may see small images that convey metadata, such as whether or not all the tests are passing for the project. You can use Shields to add some to your README. Many services also have instructions for adding a badge.
-
-## Visuals
-Depending on what you are making, it can be a good idea to include screenshots or even a video (you'll frequently see GIFs rather than actual videos). Tools like ttygif can help, but check out Asciinema for a more sophisticated method.
-
-## Installation
-Within a particular ecosystem, there may be a common way of installing things, such as using Yarn, NuGet, or Homebrew. However, consider the possibility that whoever is reading your README is a novice and would like more guidance. Listing specific steps helps remove ambiguity and gets people to using your project as quickly as possible. If it only runs in a specific context like a particular programming language version or operating system or has dependencies that have to be installed manually, also add a Requirements subsection.
-
-## Usage
-Use examples liberally, and show the expected output if you can. It's helpful to have inline the smallest example of usage that you can demonstrate, while providing links to more sophisticated examples if they are too long to reasonably include in the README.
-
-## Support
-Tell people where they can go to for help. It can be any combination of an issue tracker, a chat room, an email address, etc.
-
-## Roadmap
-If you have ideas for releases in the future, it is a good idea to list them in the README.
-
-## Contributing
-State if you are open to contributions and what your requirements are for accepting them.
-
-For people who want to make changes to your project, it's helpful to have some documentation on how to get started. Perhaps there is a script that they should run or some environment variables that they need to set. Make these steps explicit. These instructions could also be useful to your future self.
-
-You can also document commands to lint the code or run tests. These steps help to ensure high code quality and reduce the likelihood that the changes inadvertently break something. Having instructions for running tests is especially helpful if it requires external setup, such as starting a Selenium server for testing in a browser.
-
-## Authors and acknowledgment
-Show your appreciation to those who have contributed to the project.
-
-## License
-For open source projects, say how it is licensed.
-
-## Project status
-If you have run out of energy or time for your project, put a note at the top of the README saying that development has slowed down or stopped completely. Someone may choose to fork your project or volunteer to step in as a maintainer or owner, allowing your project to keep going. You can also make an explicit request for maintainers.
+![alt text](image.png)
+![alt text](image-1.png)
+测试场景	内存使用率（程序结束后）	核心结论	                    截图说明
+未使用内存池	约 12.5%	        内存碎片多，残留率高	        截图 1：无内存池 - 程序结束后内存占用
+使用内存池	约 8.3%	                内存碎片减少，残留率降低 33.6%	截图 2：有内存池 - 程序结束后内存占用
